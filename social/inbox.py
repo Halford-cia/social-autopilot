@@ -9,6 +9,9 @@ from .api import pages
 from .planner import BRANDS, LABELS
 
 
+RETENTION = timedelta(days=45)
+
+
 # Mail.app uses the Mini user's existing outgoing account. Read the message as data from stdin.
 # Neither the recipient nor customer text appears in process arguments, logs or GitHub issues.
 MAIL_SCRIPT = """
@@ -65,8 +68,9 @@ def notification(brand, platform, dest, kind, item, post):
     label = BRANDS[brand]
     comment = kind == "comments"
     inbox_link = "https://business.facebook.com/latest/inbox/all"
-    if platform == "instagram" and not comment:
-        inbox_link = "https://www.instagram.com/direct/inbox/"
+    if platform == "instagram":
+        inbox_link = ("Open Posts in the Blotato inbox: https://my.blotato.com/inbox" if comment
+                      else "https://www.instagram.com/direct/inbox/")
     if platform == "facebook":
         account = post.get("account") or {}
         if account.get("id") and account["id"] != dest["accountId"]:
@@ -101,7 +105,14 @@ def read_inbox(brand, platform, dest, store, now, api, recipient):
         store.save()
         return
     activated = datetime.fromisoformat(starts.setdefault(key, cursors[key]))
-    since = max(now - timedelta(days=45), datetime.fromisoformat(cursors[key]) - timedelta(minutes=5), activated)
+    cutoff = now - RETENTION
+    since = max(cutoff, activated)
+    # Creation time can precede the first successful read that includes an event. Once a day
+    # scan the retained window again. Only a completed scan advances this destination's marker.
+    reconciled = state.setdefault("inboxReconciled", {})
+    full_scan = key not in reconciled or now - datetime.fromisoformat(reconciled[key]) >= timedelta(days=1)
+    if not full_scan:
+        since = max(since, datetime.fromisoformat(cursors[key]) - timedelta(minutes=5))
     # A new comment can be on an old or externally published post. Read published pages
     # lazily and reuse them across comments; a DM requires no post lookup.
     posts = pages(api.get, "/posts", platform=platform, status="published", source="all", limit=250,
@@ -125,7 +136,8 @@ def read_inbox(brand, platform, dest, store, now, api, recipient):
             seen[ref] = item["createdAt"]
             store.save()
     cursors[key] = now.isoformat()
-    cutoff = now - timedelta(days=45)
+    if full_scan:
+        reconciled[key] = cursors[key]
     state["inboxSeen"] = {r: stamp for r, stamp in seen.items() if datetime.fromisoformat(stamp) >= cutoff}
     store.save()
 

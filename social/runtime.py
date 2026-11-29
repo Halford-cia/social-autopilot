@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 from datetime import datetime, time, timedelta
+from itertools import combinations
 from urllib.parse import quote
 
 from .api import RemoteError, pages, secret
@@ -337,10 +338,33 @@ def earlier_render(record, issues, store):
     return record["render"] == "b98b864"
 
 
+def corrected_title(batch):
+    return f"{BRANDS[batch['brand']]} · approve {batch['week']} · corrected destinations {identity(batch)[:8]}"
+
+
+def prior_legacy_approvals(original, combined, applied):
+    """Round six kept only the last correction, which repeated every feed changed since Sunday.
+
+    Its narrower previews used the same original batch, destinations and deterministic token.
+    Recover only exact matches to approvals this Mini actually applied, newest approval first.
+    """
+    targets = combined["targets"]
+    if len(targets) < 2 or "previewVersion" in combined or combined.get("replaces") != identity(original):
+        return
+    candidates = {}
+    for size in range(1, len(targets)):
+        for feeds in combinations(targets, size):
+            earlier = replacement(original, {p: targets[p] for p in feeds}, combined["destinations"], legacy=True)
+            candidates[identity(earlier)] = earlier
+    for token in reversed(applied):
+        if token in candidates:
+            yield candidates[token]
+
+
 def previews(brand, week, record, targets, resolved, store, issues=None):
     """The previews that may post this week: the saved one, and a replacement for any destination
-    whose configured IDs changed since it was saved (all of them for a batch saved in the round-two
-    format, which bound only names, or still shown in the b98b864 rendering, which showed no IDs). A
+    whose configured IDs or verified name changed since it was saved (all of them for a batch saved
+    in the round-two format, which bound only names, or shown in the b98b864 rendering with no IDs). A
     replacement keeps the week's receipts and needs its own approval; the saved preview keeps
     posting to the destinations that did not change."""
     batch = record["batch"]
@@ -359,8 +383,11 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
         owner = owners.get(p)
         if owner is None or owner["batch"]["targets"].get(p) != target:
             changed[p] = target
-        elif owner is not record and resolved and p in resolved and p not in owner["batch"]["destinations"]:
-            changed[p] = target
+        elif resolved and p in resolved:
+            shown = owner["batch"].get("destinations", {}).get(p)
+            # Feeds held in the original weekly preview stay held for the week.
+            if (shown is not None or owner is not record) and shown != resolved[p]:
+                changed[p] = target
     if changed:
         if resolved is None:
             raise ValueError("Pending batch destinations changed; review original batch")
@@ -378,10 +405,25 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
         owned = {p: target for p, target in targets.items() if owners.get(p) is holder}
         if owned:
             item = holder["batch"]
-            title = BRANDS[brand] + " · approve " + week
-            if holder is not record:
-                title += " · corrected destinations " + identity(item)[:8]
+            title = BRANDS[brand] + " · approve " + week if holder is record else corrected_title(item)
             yield item, holder, title, owned
+            # publish_preview just rechecked the combined issue. Once its own approval applies,
+            # it owns every listed feed. While pending, honor a still-open, unchanged earlier
+            # approval for the same confirmed feed, through the normal publish checks.
+            applied = store.data.get("appliedApprovals", {}).get(brand, [])
+            if holder is record or identity(item) in applied:
+                continue
+            confirmed = store.data.get("approvedDestinations", {}).get(brand, {})
+            remaining = set(owned)
+            for earlier in prior_legacy_approvals(batch, item, applied):
+                covered = {p: owned[p] for p, dest in earlier["destinations"].items()
+                           if p in remaining and dest == confirmed.get(p)}
+                if covered:
+                    remaining.difference_update(covered)
+                    title = corrected_title(earlier)
+                    number = issues.find("Social · " + title)
+                    if number is not None:
+                        yield earlier, {"batch": earlier, "issue": number}, title, covered
 
 
 def publish_preview(brand, cfg, store, now, api, issues, batch, record, title, resolved, owned):
@@ -454,6 +496,10 @@ def delivered(brand, store, week):
         batch = holder.get("batch")
         if isinstance(batch, dict):
             known[identity(batch)] = batch
+            if holder is not record:
+                applied = store.data.get("appliedApprovals", {}).get(brand, [])
+                for earlier in prior_legacy_approvals(record["batch"], batch, applied):
+                    known[identity(earlier)] = earlier
     lo, hi = bounds(week)
     found, unknown = {}, set()
     for key, row in store.data["writes"].items():
@@ -521,13 +567,17 @@ def monday_digest(brand, store, now, api, issues):
     By Sunday it is posted anyway, marked partial, naming what could not be measured."""
     local = now.astimezone(CT).date()
     previous = (local - timedelta(days=local.weekday() + 7)).isoformat()
-    digest_key = brand + "/" + previous
-    if digest_key not in store.data["digests"]:
-        targets, unclear = digest_targets(brand, store, previous)
+    # Every weekly draft, approval and posting receipt belongs to a brand/week batch.
+    # Include the usual previous-week report even if that week had no batch.
+    last_key = brand + "/" + previous
+    due = {k for k in store.data["batches"] if k.startswith(brand + "/") and k <= last_key}
+    for digest_key in sorted((due | {last_key}) - store.data["digests"].keys()):
+        week = digest_key.split("/")[1]
+        targets, unclear = digest_targets(brand, store, week)
         missing = [p for p in MEASURED if p not in targets]
-        if missing and local.weekday() < 6:
-            return
-        lo, hi = bounds(previous)
+        if missing and week == previous and local.weekday() < 6:
+            continue
+        lo, hi = bounds(week)
         rows = pages(
             api.get,
             "/posts",
@@ -540,9 +590,9 @@ def monday_digest(brand, store, now, api, issues):
             if not key.startswith(brand + "/") or receipt.get("status") != "published":
                 continue
             _, day, platform = key.split("/")
-            if platform in MEASURED and previous <= day < hi.date().isoformat():
+            if platform in MEASURED and week <= day < hi.date().isoformat():
                 published.setdefault(platform, []).append(receipt.get("publicUrl"))
-        report = digest(brand, previous, targets, rows, published=published)
+        report = digest(brand, week, targets, rows, published=published)
         if missing:
             report += (
                 "\n\nPartial: not measured: "
@@ -557,7 +607,7 @@ def monday_digest(brand, store, now, api, issues):
                 + ": the destination of some posts the Mini submitted that week could not be recovered from "
                 "the saved previews, so those posts may be missing from the totals above."
             )
-        store.data["digests"][digest_key] = notice(issues, BRANDS[brand] + " · digest " + previous, report)
+        store.data["digests"][digest_key] = notice(issues, BRANDS[brand] + " · digest " + week, report)
         store.save()
 
 

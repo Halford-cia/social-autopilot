@@ -29,13 +29,13 @@ def current_format(batch):
     return isinstance(shown, dict) and all(isinstance(d, dict) for d in shown.values())
 
 
-def replacement(batch, targets, destinations):
-    """A new preview for the destinations whose configured IDs changed (or for a whole batch saved in
-    an older format). It keeps the week's captions, times and photos, lists only those destinations,
+def replacement(batch, targets, destinations, *, legacy=False):
+    """A new preview for destinations whose names or IDs changed (or a batch in an older format).
+    It keeps the week's captions, times and photos, lists only those destinations,
     and carries its own approval token. Rows already sent for this week stay in the ledger."""
     dests = json.loads(json.dumps({p: destinations[p] for p in targets if p in destinations}))
     days = [dict(d, platforms=[p for p in channels(batch["brand"], d["media"]) if p in dests]) for d in batch["days"]]
-    return dict(
+    updated = dict(
         brand=batch["brand"],
         week=batch["week"],
         targets=json.loads(json.dumps(targets)),
@@ -43,6 +43,9 @@ def replacement(batch, targets, destinations):
         destinations=dests,
         replaces=identity(batch),
     )
+    if not legacy:
+        updated["previewVersion"] = 2
+    return updated
 
 
 def plan(brand, start, media, targets=None, *, compose=None, destinations=None):
@@ -77,7 +80,8 @@ def plan(brand, start, media, targets=None, *, compose=None, destinations=None):
             )
         )
     # Copies: the saved batch never shares a dict with the live config or this cycle's lookups.
-    batch = dict(brand=brand, week=start.isoformat(), targets=json.loads(json.dumps(targets or {})), days=days)
+    batch = dict(brand=brand, week=start.isoformat(), targets=json.loads(json.dumps(targets or {})),
+                 days=days, previewVersion=2)
     if destinations is not None:
         batch["destinations"] = json.loads(json.dumps(destinations))
     return batch
@@ -175,14 +179,20 @@ def preview(batch):
             ref = {"facebook": ("Page ID", "pageId"), "googlebusiness": ("location", "locationId")}.get(p)
             return f"“{d['name']}”" + (f" ({ref[0]} `{d.get(ref[1])}`)" if ref else "")
 
+        if batch.get("previewVersion") == 2:
+            inbox_note = ("Approving confirms these are this brand’s accounts. The Mini then emails new "
+                          "Instagram and Facebook comments and DMs to Hank. Hank handles all replies.")
+        else:
+            # The exact wording of an outstanding issue is part of its approval.
+            inbox_note = ("Approving also confirms these are this brand’s accounts. The inbox for these accounts "
+                          + ("(automatic replies included) " if batch["brand"] == "eden" else "")
+                          + "starts only after that.")
         lines += [
             "**Destinations (as Blotato reports them)**",
             "",
             *[f"- {LABELS[p]}: " + shown(p) for p in LABELS if p in batch["targets"]],
             "",
-            "Approving also confirms these are this brand’s accounts. The inbox for these accounts "
-            + ("(automatic replies included) " if batch["brand"] == "eden" else "")
-            + "starts only after that.",
+            inbox_note,
             "",
         ]
     for d in batch["days"]:

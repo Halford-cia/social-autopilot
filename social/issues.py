@@ -33,7 +33,7 @@ class Issues:
             raise RuntimeError("GitHub operation failed")
         return json.loads(result.stdout)
 
-    def ensure(self, title, body):
+    def find(self, title):
         if self.cache is None:
             blocks = self.api(self.base + "/issues?state=all&per_page=100", paginate=True)
             self.cache = {
@@ -42,7 +42,10 @@ class Issues:
                 for i in block
                 if "pull_request" not in i and i["user"]["id"] == self.actor
             }
-        if title not in self.cache:
+        return self.cache.get(title)
+
+    def ensure(self, title, body):
+        if self.find(title) is None:
             issue = self.api(self.base + "/issues", {"title": title, "body": body})
             self.cache[title] = issue["number"]
         return self.cache[title]

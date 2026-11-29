@@ -90,11 +90,12 @@ class Ticks:
 
         def ensure(title, body):
             if title not in self.numbers:
-                self.numbers[title] = len(self.numbers) + 1
+                self.numbers[title] = max(self.numbers.values(), default=0) + 1
                 self.bodies[self.numbers[title]] = body
             return self.numbers[title]
 
         self.issues.ensure.side_effect = ensure
+        self.issues.find.side_effect = self.numbers.get
         self.issues.read.side_effect = lambda n: (self.bodies[n], self.comments.get(n, []))
         self.issues.open.return_value = True
 
