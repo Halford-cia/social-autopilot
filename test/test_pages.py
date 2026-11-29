@@ -2,16 +2,12 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from social.inbox import BOOKING
 from social.runtime import State, process_inbox
 
-BUDGET = {"contactChargeLimitCents": 100, "contactChargeCents": 2, "billingPeriodDay": 1}
-
-
 class FacebookPages(unittest.TestCase):
-    def test_unassigned_dm_is_handed_off_without_reply_or_raw_text(self):
+    def test_unassigned_dm_emails_hank_without_guessing_its_brand(self):
         now = datetime(2026, 11, 30, 19, tzinfo=UTC)
         item = dict(
             platform="facebook",
@@ -25,15 +21,17 @@ class FacebookPages(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
             store.data["inboxSince"]["eden/facebook/parent/page"] = (now - timedelta(hours=1)).isoformat()
-            api, issues = Mock(), Mock()
-            issues.ensure.return_value = 3
+            api = Mock()
+            mail = self.enterContext(patch("social.inbox.send_email"))
             api.get.side_effect = lambda path, **params: {"items": [item] if path == "/messages" else []}
             process_inbox(
-                "eden", {"facebook": {"accountId": "parent", "pageId": "page"}}, store, now, api, issues, Mock()
+                "eden", {"facebook": {"accountId": "parent", "pageId": "page"}}, store, now, api, "hank"
             )
-            issues.ensure.assert_called_once()
+            mail.assert_called_once()
+            self.assertIn("Unassigned Page", mail.call_args.args[1])
+            self.assertIn(item["text"], mail.call_args.args[2])
             api.post.assert_not_called()
-            self.assertNotIn("private-sender", str(issues.ensure.call_args))
+            self.assertNotIn("private-sender", str(mail.call_args))
 
     def test_shared_login_cannot_send_an_eden_reply_to_acacia_comment(self):
         now = datetime(2026, 11, 30, 19, tzinfo=UTC)
@@ -52,10 +50,8 @@ class FacebookPages(unittest.TestCase):
         def run(page):
             with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
                 store.data["inboxSince"]["eden/facebook/parent/eden-page"] = (now - timedelta(minutes=30)).isoformat()
-                api, issues, writer = Mock(), Mock(), Mock()
-                # A reply that passes validation, so only the Page check can stop the send.
-                writer.generate.return_value = "Happy to help! " + BOOKING
-                api.post.return_value = {"id": "sent"}
+                api = Mock()
+                mail = self.enterContext(patch("social.inbox.send_email"))
 
                 def get(path, **params):
                     if path == "/comments":
@@ -66,11 +62,9 @@ class FacebookPages(unittest.TestCase):
 
                 api.get.side_effect = get
                 target = {"facebook": {"accountId": "parent", "pageId": "eden-page"}}
-                process_inbox("eden", target, store, now, api, issues, writer, BUDGET)
-                return api, writer
+                process_inbox("eden", target, store, now, api, "hank")
+                api.post.assert_not_called()
+                return mail
 
-        api, writer = run("eden-page")  # control: the same comment on Stay Eden's own Page
-        api.post.assert_called_once()
-        api, writer = run("acacia-page")
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
+        run("eden-page").assert_called_once()
+        run("acacia-page").assert_not_called()

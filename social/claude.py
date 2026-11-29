@@ -6,9 +6,8 @@ from datetime import UTC, datetime
 from .api import RemoteError, request, secret
 
 SONNET = "claude-sonnet-5-5"
-HAIKU = "claude-haiku-5-5"
 # Integer nanodollars per token at standard global rates for short, uncached requests.
-RATES = {SONNET: (2000, 10000), HAIKU: (100, 500)}
+RATES = {SONNET: (2000, 10000)}
 
 
 class RunLimit(RuntimeError):
@@ -55,8 +54,8 @@ class Claude:
                 "inference_geo": "global",
             }
         ).encode()
-        # Bound our two fixed-format, text-only prompts at one token per serialized byte
-        # plus framing headroom. Keep every request in Haiku's short-context price tier.
+        # Bound the weekly text-only prompt at one token per serialized byte
+        # plus framing headroom. Keep every request in the short-context price tier.
         input_bound = len(body) + 256
         if input_bound > 100_000 or type(max_tokens) is not int or max_tokens <= 0:
             raise ValueError("Unsupported Claude request size")

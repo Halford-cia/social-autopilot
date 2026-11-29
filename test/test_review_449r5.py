@@ -3,182 +3,21 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from test_review_449r import BUDGET, dm, valid_writer
+from test_review_449r import valid_writer
 from test_review_449r2 import PHOTO, Ticks, sunday, valid_cfg
 from test_review_449r3 import blotato, sent_to, slots
 from test_review_449r4 import approve, fb_row
 
 from social.api import RemoteError
 from social.claude import RunLimit
-from social.planner import CT
-from social.runtime import State, event_ref, monday_digest, process_inbox, tick_brand
+from social.runtime import State, monday_digest, tick_brand
 from social.workflow import record_confirmation
 
 FIXTURES = Path(__file__).parent / "fixtures"
-
-
-class ClosedHandoffBeyondRetention(unittest.TestCase):
-    """P0-1: a closed handoff clears a conversation only while Blotato still holds everything since the close."""
-
-    def run_gap(self, brand, gap_days, host_wrote_again):
-        start = datetime(2026, 11, 30, 8, tzinfo=CT)
-        close, host = start + timedelta(hours=2), start + timedelta(hours=4)
-        follow = host + timedelta(days=gap_days)
-        rows = []
-        api, issues, writer = Mock(), Mock(), valid_writer()
-        clock = {"now": start}
-        issues.ensure.side_effect = lambda *a: issues.ensure.call_count
-        issues.open.side_effect = lambda n: n != 1 or clock["now"] < close
-        issues.closed_at.side_effect = lambda n: close.isoformat() if n == 1 else None
-        api.post.return_value = {"id": "response"}
-
-        def get(path, **params):
-            if path == "/messages":  # Blotato keeps 45 days, newest first
-                now = clock["now"]
-                kept = [m for m in rows if now - timedelta(days=45) <= datetime.fromisoformat(m["createdAt"]) <= now]
-                return {"items": list(reversed(kept))}
-            if path.startswith("/conversations/"):
-                return {"id": "thread", "accountId": "a", "platform": "instagram", "createdAt": rows[0]["createdAt"]}
-            return {"items": []}
-
-        api.get.side_effect = get
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-
-            def tick(t):
-                clock["now"] = t
-                process_inbox(brand, {"instagram": {"accountId": "a"}}, store, t, api, issues, writer, BUDGET)
-
-            tick(start)
-            rows.append(dm("request", "Please change the dates of our stay.", start + timedelta(minutes=10)))
-            tick(start + timedelta(minutes=15))
-            self.assertEqual(issues.ensure.call_count, 1)  # the handoff
-            host_row = dict(direction="outgoing", status="sent", senderId="stay-eden-account")
-            rows.append(dm("resolved", "I moved your dates.", start + timedelta(hours=1)) | host_row)
-            tick(close + timedelta(minutes=15))
-            if host_wrote_again:
-                rows.append(dm("host", "Can we speak when you arrive about the refund?", host) | host_row)
-            tick(host + timedelta(minutes=15))
-            for day in range(1, gap_days):
-                tick(host + timedelta(days=day))
-            rows.append(dm("follow", "Are you available?", follow))
-            tick(follow + timedelta(minutes=5))
-            return api, writer, store.data["events"][event_ref(brand, "messages", "follow")]
-
-    def test_question_after_the_hosts_message_aged_out_goes_to_the_host(self):
-        api, writer, event = self.run_gap("eden", 46, True)
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()  # no Haiku call
-        self.assertEqual(event["status"], "human")
-
-    def test_a_close_older_than_retention_never_clears_even_with_no_visible_later_message(self):
-        api, writer, event = self.run_gap("eden", 46, False)
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
-        self.assertEqual(event["status"], "human")
-
-    def test_control_44_days_with_the_host_message_still_visible_goes_to_the_host(self):
-        api, writer, event = self.run_gap("eden", 44, True)
-        api.post.assert_not_called()
-        self.assertEqual(event["status"], "human")
-
-    def test_control_a_recent_resolved_handoff_with_nothing_since_gets_one_answer(self):
-        api, writer, event = self.run_gap("eden", 1, False)
-        api.post.assert_called_once()
-        writer.generate.assert_called_once()
-        self.assertEqual(event["status"], "queued")
-
-
-def top_comment(cid, who, text, when):
-    return dict(
-        id=cid,
-        postId="post",
-        accountId="ig",
-        platform="instagram",
-        authorId=who,
-        isAuthor=False,
-        text=text,
-        status="posted",
-        parentCommentId=None,
-        createdAt=when.isoformat(),
-    )
-
-
-class SecondTopLevelComment(unittest.TestCase):
-    """P0-2: an open handoff covers the same guest's other top-level comments on that post."""
-
-    DAY = datetime(2026, 11, 30, 8, tzinfo=CT)
-
-    def run_day(self, brand, second_author, before_upgrade=False):
-        feed, api, issues, writer = [], Mock(), Mock(), valid_writer()
-        api.post.return_value = {"id": "queued"}
-        issues.ensure.side_effect = lambda *a: issues.ensure.call_count
-        issues.open.return_value = True
-        listed = []
-
-        def get(path, **params):
-            if path == "/comments" and "parentCommentId" not in params:
-                listed.append(params)
-                rows = [c for c in feed if params.get("postId") in (None, c["postId"])]
-                return {"items": list(reversed(rows))}
-            return {"items": []}
-
-        api.get.side_effect = get
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-
-            def tick(h, m=0):
-                process_inbox(brand, {"instagram": {"accountId": "ig"}}, store, self.DAY.replace(hour=h, minute=m), api, issues, writer, BUDGET)
-
-            tick(8)
-            refund = "I need to talk to the host about my refund. I will check back here at noon."
-            feed.append(top_comment("first", "one", refund, self.DAY.replace(hour=9)))
-            tick(9, 15)
-            self.assertEqual(store.data["events"][event_ref(brand, "comments", "first")]["status"], "human")
-            if before_upgrade:
-                # A ledger from before this fix linked the handoff only to the first comment's own thread.
-                root = event_ref(brand, "instagram/comments", "first")
-                store.data["threads"] = {k: v for k, v in store.data["threads"].items() if k == root}
-            tick(11, 45)
-            feed.append(top_comment("second", second_author, "Are you available?", self.DAY.replace(hour=12)))
-            tick(12, 15)
-            return api, writer, store.data["events"][event_ref(brand, "comments", "second")], listed
-
-    def test_same_guest_second_comment_stays_with_the_host(self):
-        api, writer, event, _ = self.run_day("eden", "one")
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
-        self.assertEqual(event["status"], "human")
-
-    def test_same_guest_second_comment_held_for_a_handoff_opened_before_the_upgrade(self):
-        api, writer, event, listed = self.run_day("eden", "one", before_upgrade=True)
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
-        self.assertEqual(event["status"], "human")
-        self.assertTrue(any(p.get("postId") == "post" for p in listed))  # the post's comments were read
-
-    def test_control_a_different_commenters_question_gets_one_answer(self):
-        api, writer, event, _ = self.run_day("eden", "two")
-        api.post.assert_called_once()
-        writer.generate.assert_called_once()
-        self.assertEqual(event["status"], "queued")
-
-    def test_control_acacia_never_replies(self):
-        api, writer, event, _ = self.run_day("acacia", "one")
-        api.post.assert_not_called()
-        self.assertEqual(event["status"], "human")
-
-    def test_unidentified_commenter_is_handed_to_the_host(self):
-        from social.runtime import same_author_handed_off
-
-        api, issues = Mock(), Mock()
-        item = top_comment("x", None, "Are you available?", self.DAY)
-        self.assertTrue(same_author_handed_off(api, "eden", "instagram", {"accountId": "ig"}, item, {}, {}, issues))
-        api.get.side_effect = RemoteError(503)
-        item["authorId"] = "one"
-        self.assertTrue(same_author_handed_off(api, "eden", "instagram", {"accountId": "ig"}, item, {}, {}, issues))
 
 
 def record_for(store, su):
@@ -236,7 +75,10 @@ class PageMissingAtPreview(unittest.TestCase):
             run.tick(slots(record["batch"])[0])
             self.assertEqual(len(sent_to(api, "instagram")), 1)
             self.assertEqual(sent_to(api, "facebook"), [])
-            self.assertTrue([t for t in run.numbers if "destinations changed" in t])
+            notices = [run.bodies[n] for t, n in run.numbers.items() if "destinations changed" in t]
+            self.assertEqual(len(notices), 1)
+            self.assertIn("Facebook Page", notices[0])
+            self.assertIn("Instagram", notices[0])
 
 
 class ApprovalOrderAfterCorrection(unittest.TestCase):

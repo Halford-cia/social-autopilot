@@ -1,84 +1,136 @@
-"""Only complete, single-intent questions qualify. Unrecognized text stays in the provider inbox."""
-
-import re
+"""Read incoming activity for confirmed destinations and email the operator."""
+import hashlib
+import json
+import subprocess
 from datetime import datetime, timedelta
+from urllib.parse import quote, urlsplit
 
-from .planner import BOOK
-
-BOOKING = "Pick your stay, then check dates and book through the listing. " + BOOK
-AREA = "Our stays are near Fredericksburg, Texas, about 15 to 20 minutes from downtown, near wineries and Luckenbach."
-MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-DAY = r"(?:[1-9]|[12][0-9]|3[01])(?:st|nd|rd|th)?"
-DATE = rf"(?:{MONTH} {DAY}|\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?|\d{{4}}-\d{{2}}-\d{{2}})"
-WHEN = rf"(?:this weekend|next weekend|tonight|{DATE}(?:\s*(?:-|–|to|through)\s*(?:{DATE}|{DAY}))?)"
-STAY = r"(?:it|this|cherry cove|oak retreat|pecan haven|cloud dome|lunar dome|treehouse serenity dome|walnut horizon|cozy tiny home|das grun haus|the hidden tavern)"
-FAQ = [
-    (
-        rf"(?:is {STAY} available|are you available|(?:do you have |any )?availability)(?: (?:for |on )?{WHEN})?",
-        BOOKING,
-    ),
-    (r"how (?:can|do) (?:i|we) make a reservation", BOOKING),
-    (r"how far are you from downtown(?: fredericksburg)?", AREA),
-    (
-        r"(?:how (?:do|can) (?:i|we) (?:book|reserve)(?: a stay)?|where (?:do|can) (?:i|we) book|booking link)",
-        BOOKING,
-    ),
-    (
-        r"(?:availability|(?:any|do you have) availability(?: this weekend)?|(?:are you|is (?:it|this)) available(?: this weekend)?|how (?:do|can) i check availability)",
-        BOOKING,
-    ),
-    (r"(?:where are (?:you|the stays)(?: located)?|what area are you in|where is stay eden)", AREA),
-]
+from .api import pages
+from .planner import BRANDS, LABELS
 
 
-def classify(text):
-    if not isinstance(text, str):
-        return None
-    normalized = " ".join(text.casefold().strip().split()).rstrip("?!.")
-    normalized = re.sub(r"^(?:hi|hello|hey)[,!]? +", "", normalized)
-    return next((reply for pattern, reply in FAQ if re.fullmatch(pattern, normalized)), None)
+# Mail.app uses the Mini user's existing outgoing account. Read the message as data from stdin.
+# Neither the recipient nor customer text appears in process arguments, logs or GitHub issues.
+MAIL_SCRIPT = """
+ObjC.import('Foundation');
+const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+const note = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
+const mail = Application('Mail');
+const msg = mail.OutgoingMessage({subject: note.subject, content: note.body, visible: false});
+mail.outgoingMessages.push(msg);
+msg.toRecipients.push(mail.ToRecipient({address: note.to}));
+if (!msg.send()) throw Error('Mail did not accept the notification');
+"""
 
 
-def route(brand, kind, item, dest, now):
-    dm = kind == "messages"
-    if (dm and item.get("direction") == "outgoing") or (not dm and item.get("isAuthor") is True):
-        return "ignore", None
-    if not dm and item.get("accountId") != dest["accountId"]:
-        return "ignore", None
-    if brand == "acacia":
-        return (
-            "draft",
-            "Thanks for reaching out to Acacia Roofing. Our office can help with your roofing question.",
-        )
-    reply = classify(item.get("text"))
-    if not reply:
-        return "human", None
-    try:
-        age = now - datetime.fromisoformat(item["createdAt"])
-    except (KeyError, TypeError, ValueError):
-        return "human", None
-    if age < timedelta() or age >= timedelta(hours=24):
-        return "human", None
-    if dm:
-        if (
-            item.get("direction") != "incoming"
-            or item.get("status") != "delivered"
-            or item.get("payload")
-            or not item.get("senderId")
-            or (item["platform"] == "facebook" and item.get("recipientId") != dest["pageId"])
-        ):
-            return "human", None
-        target = {"targetType": item["platform"]}
-        if item["platform"] == "facebook":
-            target["pageId"] = dest["pageId"]
-        return "send", dict(
-            accountId=dest["accountId"], recipientId=item["senderId"], text=reply, target=target
-        )
-    if (
-        item.get("isAuthor") is not False
-        or item.get("status") != "posted"
-        or item.get("parentCommentId")
-        or not item.get("postId")
+def send_email(recipient, subject, body):
+    if not isinstance(recipient, str) or recipient.count("@") != 1 or any(
+        c.isspace() or c in '<>,;' for c in recipient
     ):
-        return "human", None
-    return "send", dict(postId=item["postId"], parentCommentId=item["id"], text=reply)
+        raise ValueError("Set notificationEmail to Hank's mailbox")
+    subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-e", MAIL_SCRIPT],
+        input=json.dumps({"to": recipient, "subject": subject, "body": body}).encode(),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True,
+    )
+
+
+def event_ref(owner, kind, eid):
+    return hashlib.sha256(f"{owner}/{kind}/{eid}".encode()).hexdigest()[:20]
+
+
+def inbox_key(brand, platform, dest):
+    return "/".join([brand, platform, dest["accountId"]] + ([dest["pageId"]] if dest.get("pageId") else []))
+
+
+def incoming(api, platform, dest, since, now):
+    for kind in ("comments", "messages"):
+        params = dict(platform=platform, accountId=dest["accountId"], limit=100)
+        if kind == "comments":
+            params["since"] = since.isoformat()
+        for item in pages(api.get, "/" + kind, **params):
+            when = datetime.fromisoformat(item["createdAt"])
+            if when < since:  # Both endpoints list newest first.
+                break
+            if when > now or item.get("platform") != platform:
+                continue
+            if kind == "comments":
+                if item.get("isAuthor") is False and item.get("accountId") == dest["accountId"]:
+                    yield kind, item
+            elif item.get("direction") == "incoming":
+                yield kind, item
+
+
+def notification(brand, platform, dest, kind, item, post):
+    label = BRANDS[brand]
+    comment = kind == "comments"
+    inbox_link = "https://business.facebook.com/latest/inbox/all"
+    if platform == "instagram" and not comment:
+        inbox_link = "https://www.instagram.com/direct/inbox/"
+    if platform == "facebook":
+        account = post.get("account") or {}
+        if account.get("id") and account["id"] != dest["accountId"]:
+            return None
+        page = (account.get("subaccount") or {}).get("id") if comment else item.get("recipientId")
+        if page and page != dest["pageId"]:
+            return None  # The connected login can administer both brands.
+        if page:
+            inbox_link += "?asset_id=" + quote(page, safe="")
+        else:
+            label = "Unassigned Page"
+
+    link = (post.get("state") or {}).get("postUrl")
+    if not link or urlsplit(link).scheme != "https":
+        link = inbox_link
+    if comment:
+        post_id = item.get("postId") or item.get("platformPostId") or "unavailable"
+        context = f"Post {post_id}\n{post.get('text') or '(Caption unavailable)'}"
+    else:
+        context = f"Direct conversation {item.get('conversationId') or item['id']} (no linked post)"
+    subject = f"{label} · {LABELS[platform]} · {'comment' if comment else 'direct message'}"
+    body = f"{context}\nReceived {item['createdAt']}\n\n{item.get('text') or '(No text supplied)'}\n\n{link}"
+    return subject, body
+
+
+def read_inbox(brand, platform, dest, store, now, api, recipient):
+    state = store.data
+    key = inbox_key(brand, platform, dest)
+    cursors, starts = state["inboxSince"], state.setdefault("activated", {})
+    if key not in cursors:
+        cursors[key] = starts[key] = now.isoformat()
+        store.save()
+        return
+    activated = datetime.fromisoformat(starts.setdefault(key, cursors[key]))
+    since = max(now - timedelta(days=45), datetime.fromisoformat(cursors[key]) - timedelta(minutes=5), activated)
+    # A new comment can be on an old or externally published post. Read published pages
+    # lazily and reuse them across comments; a DM requires no post lookup.
+    posts = pages(api.get, "/posts", platform=platform, status="published", source="all", limit=250,
+                  since="1970-01-01T00:00:00Z", until=now.isoformat())
+    cache = {}
+    seen = state.setdefault("inboxSeen", {})
+    for kind, item in incoming(api, platform, dest, since, now):
+        owner = dest["accountId"] if platform == "facebook" else brand
+        ref = event_ref(owner, kind, item["id"])
+        if ref in seen or event_ref(brand, kind, item["id"]) in seen:  # includes pre-upgrade keys
+            continue
+        pid = item.get("postId") if kind == "comments" else None
+        if pid and pid not in cache:
+            for post in posts:
+                cache[post["id"]] = post
+                if post["id"] == pid:
+                    break
+        note = notification(brand, platform, dest, kind, item, cache.get(pid, {}))
+        if note:
+            send_email(recipient, *note)
+            seen[ref] = item["createdAt"]
+            store.save()
+    cursors[key] = now.isoformat()
+    cutoff = now - timedelta(days=45)
+    state["inboxSeen"] = {r: stamp for r, stamp in seen.items() if datetime.fromisoformat(stamp) >= cutoff}
+    store.save()
+
+
+def process_inbox(brand, targets, store, now, api, recipient):
+    for platform, dest in targets.items():
+        if platform in ("instagram", "facebook"):
+            read_inbox(brand, platform, dest, store, now, api, recipient)

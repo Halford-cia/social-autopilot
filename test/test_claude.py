@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from social.api import RemoteError
-from social.claude import HAIKU, SONNET, Claude, RunLimit
+from social.claude import SONNET, Claude, RunLimit
 from social.runtime import State
 
 NOW = datetime(2026, 11, 30, tzinfo=UTC)
@@ -52,7 +52,7 @@ class ClaudeContract(unittest.TestCase):
     def test_env_alone_cannot_authorize_request(self):
         self.keys.return_value = Mock(returncode=44, stdout="")
         with self.assertRaises(ValueError):
-            self.client.generate(HAIKU, "role", "text", 100)
+            self.client.generate(SONNET, "role", "text", 100)
         self.send.assert_not_called()
 
     def test_durable_reservation_retained_on_unknown_outcome(self):
@@ -69,10 +69,10 @@ class ClaudeContract(unittest.TestCase):
         self.assertGreaterEqual(held, 100 * 10000)
         self.assertNotIn("prompt", self.store.file.read_text())
 
-    def test_limits_apply_across_models_and_stop_before_billable_request(self):
+    def test_limits_apply_across_drafts_and_stop_before_billable_request(self):
         self.client = self.make(CONFIG | {"maxTokensPerRun": 1000})
-        self.send.return_value = response(HAIKU, 85, 90)
-        self.client.generate(HAIKU, "role", "text", 100)
+        self.send.return_value = response(SONNET, 85, 90)
+        self.client.generate(SONNET, "role", "text", 100)
         with self.assertRaises(RunLimit):
             self.client.generate(SONNET, "role", "text", 825)
         self.assertEqual(self.send.call_count, 1)
@@ -97,10 +97,10 @@ class ClaudeContract(unittest.TestCase):
         # First observe the reservation made by this exact request on the wire.
         self.send.side_effect = RemoteError()
         with self.assertRaises(RemoteError):
-            self.client.generate(HAIKU, "short role", "question", 100)
+            self.client.generate(SONNET, "short role", "question", 100)
         capped = self.make(CONFIG | {"maxTokensPerRun": self.client.tokens})
         with self.assertRaises(RunLimit):
-            capped.generate(HAIKU, "short role", "question", 100)
+            capped.generate(SONNET, "short role", "question", 100)
 
     def test_broken_usage_receipt_retains_reservation_and_stops(self):
         for malformed in (None, [], {"usage": None}, {"usage": {"input_tokens": -1}}):

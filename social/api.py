@@ -72,6 +72,8 @@ class Blotato:
         return self.send("GET", self.base + path + query, self.headers)
 
     def post(self, path, body):
+        if path not in ("/posts", "/media/uploads"):
+            raise ValueError("Unsupported Blotato write")
         return self.send("POST", self.base + path, self.headers, json.dumps(body).encode())
 
     def upload(self, data):

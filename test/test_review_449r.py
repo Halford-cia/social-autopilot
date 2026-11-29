@@ -15,16 +15,14 @@ from PIL import Image
 from social.api import RemoteError
 from social.cli import load_example
 from social.digest import digest
-from social.inbox import BOOKING
 from social.issues import Issues
 from social.media import FLAGS, media_picker, recheck_company, sanitize
 from social.planner import CT, identity, plan, preview
-from social.runtime import State, audit_delivery, check_destinations, process_inbox, tick_brand
+from social.runtime import State, audit_delivery, check_destinations, tick_brand
 from social.workflow import publish
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CLEAR = dict.fromkeys(FLAGS, False)
-BUDGET = {"contactChargeLimitCents": 100, "contactChargeCents": 2, "billingPeriodDay": 1}
 TARGETS = {"instagram": {"accountId": "ig"}, "facebook": {"accountId": "fb", "pageId": "page"}}
 NAMES = {"instagram": "@stayeden_fredericksburgtx", "facebook": "Stay Eden"}
 # What check_destinations resolves: the configured IDs plus the name Blotato reports (449r2 P0-1).
@@ -37,20 +35,11 @@ def renamed(platform, name):
     return DESTS | {platform: dict(DESTS[platform], name=name)}
 
 
-def conversation_get(started, cid="thread"):
-    """Conversation metadata for a DM thread Blotato reports as started at `started` (449r2 P0-2)."""
-    return {"id": cid, "accountId": "a", "platform": "instagram", "createdAt": started.isoformat()}
-
-
 def valid_writer():
-    """Captions from the offline demo writer; a reply that passes reply validation."""
-    from social.claude import HAIKU
     from social.cli import DemoWriter
 
     writer = Mock()
-    writer.generate.side_effect = lambda model, *a: (
-        "Happy to help! " + BOOKING if model == HAIKU else DemoWriter().generate(model, *a)
-    )
+    writer.generate.side_effect = DemoWriter().generate
     return writer
 
 
@@ -298,115 +287,6 @@ def dm(mid, text, stamp, conversation="thread", sender="guest"):
     )
 
 
-class ConversationContext(unittest.TestCase):
-    """P0-4: a follow-up in a conversation that began before activation goes to the host."""
-
-    def run_inbox(self, history):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        new = dm("new", "Are you available?", now)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            store.data["inboxSince"]["eden/instagram/a"] = (now - timedelta(minutes=15)).isoformat()
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            issues.ensure.return_value = 4
-            api.post.return_value = {"id": "sent"}
-
-            def get(path, **params):
-                if path == "/conversations/thread":
-                    # Blotato reports the conversation as new, so only its history decides.
-                    return conversation_get(now - timedelta(minutes=5))
-                if path != "/messages":
-                    return {"items": []}
-                if params.get("conversationId") == "thread":
-                    return {"items": [new, *history(now)]}
-                return {"items": [new]}
-
-            api.get.side_effect = get
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, writer, BUDGET)
-            return api, issues, writer
-
-    def test_refund_request_before_activation_keeps_the_thread_with_the_host(self):
-        api, issues, writer = self.run_inbox(
-            lambda now: [dm("old", "I need a host about my refund", now - timedelta(hours=1))]
-        )
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
-        issues.ensure.assert_called_once()
-
-    def test_first_message_of_a_new_conversation_still_gets_a_reply(self):
-        api, issues, _ = self.run_inbox(lambda now: [])
-        api.post.assert_called_once()
-        issues.ensure.assert_not_called()
-
-
-class ContactBudget(unittest.TestCase):
-    """P0-6: each new Blotato active contact reserves its worst-case charge before the send."""
-
-    def test_reply_budget_counts_distinct_contacts_and_holds_the_rest(self):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            store.data["inboxSince"]["eden/instagram/a"] = (now - timedelta(minutes=15)).isoformat()
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            issues.ensure.return_value = 4
-            api.post.return_value = {"id": "sent"}
-            batch = [dm("1", "How do I book?", now, "c1", "guest-1")]
-
-            def get(path, **p):
-                if path.startswith("/conversations/"):
-                    return conversation_get(now, path.rsplit("/", 1)[1])
-                if path == "/messages":
-                    return {"items": [m for m in batch if p.get("conversationId") in (None, m["conversationId"])]}
-                return {"items": []}
-
-            api.get.side_effect = get
-            limits = BUDGET | {"contactChargeLimitCents": 2}
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, writer, limits)
-            self.assertEqual(api.post.call_count, 1)
-            period = store.data["blotatoContacts"]["2026-11-01"]
-            self.assertEqual(period["reservedCents"], 2)
-            self.assertNotIn("guest-1", json.dumps(store.data))
-            now += timedelta(minutes=15)
-            batch = [dm("2", "How do I book?", now, "c2", "guest-2")]
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, writer, limits)
-            self.assertEqual(api.post.call_count, 1)
-            self.assertTrue(any("budget" in c.args[0] for c in issues.ensure.call_args_list))
-
-    def test_uncertain_send_keeps_its_reservation(self):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            store.data["inboxSince"]["eden/instagram/a"] = (now - timedelta(minutes=15)).isoformat()
-            api, issues = Mock(), Mock()
-            message = dm("1", "How do I book?", now, "c1", "guest-1")
-            api.get.side_effect = lambda path, **p: (
-                conversation_get(now, "c1")
-                if path == "/conversations/c1"
-                else {"items": [message] if path == "/messages" else []}
-            )
-            api.post.side_effect = RemoteError()
-            with self.assertRaises(RemoteError):
-                process_inbox(
-                    "eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, valid_writer(), BUDGET
-                )
-            saved = json.loads(store.file.read_text())
-            self.assertEqual(saved["blotatoContacts"]["2026-11-01"]["reservedCents"], 2)
-
-    def test_example_config_sets_an_explicit_contact_budget(self):
-        from social.runtime import validate_config
-
-        cfg = load_example()
-        self.assertEqual(set(cfg["blotato"]), set(BUDGET))
-        # The negative case starts from a config that passes, so only the budget can reject it
-        # (449r3 P1-5: the example's approverId 0 used to reject it on its own).
-        cfg["approverId"] = 123
-        for brand, block in cfg["brands"].items():
-            for platform, dest in block["targets"].items():
-                for key in dest:
-                    dest[key] = f"{brand}-{platform}-{key}"
-        validate_config(cfg)
-        cfg["blotato"]["contactChargeLimitCents"] = -1
-        with self.assertRaisesRegex(ValueError, "Blotato contact budget"):
-            validate_config(cfg)
-
-
 class WithdrawnPhoto(unittest.TestCase):
     """P0-5: the source photo is rechecked before each pending submission."""
 
@@ -552,30 +432,6 @@ class BoundedPolling(unittest.TestCase):
             audit_delivery("eden", store, due + timedelta(days=days), api, issues)
         self.assertEqual(state["writes"]["eden/2026-12-01/facebook"]["status"], "unresolved")
         self.assertEqual(issues.ensure.call_count, 1)
-
-    def test_queued_reply_that_never_resolves_is_alerted(self):
-        sent = datetime(2026, 12, 1, 12, tzinfo=CT)
-        state = {
-            "writes": {},
-            "events": {
-                "r": dict(
-                    brand="eden",
-                    kind="messages",
-                    platform="instagram",
-                    time=sent.isoformat(),
-                    status="queued",
-                    id="m",
-                )
-            },
-        }
-        store, api, issues = Mock(data=state), Mock(), Mock()
-        api.get.return_value = {"status": "pending"}
-        issues.ensure.return_value = 3
-        for days in (2, 3):
-            audit_delivery("eden", store, sent + timedelta(days=days), api, issues)
-        self.assertEqual(state["events"]["r"]["status"], "unresolved")
-        self.assertEqual(issues.ensure.call_count, 1)
-
 
 class PersistentPause(unittest.TestCase):
     """P1-4: the documented pause survives a login."""

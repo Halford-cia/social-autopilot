@@ -13,9 +13,9 @@ from PIL import Image
 
 from social.cli import load_example
 from social.planner import CT, identity, plan, preview
-from social.runtime import State, audit_delivery, process_inbox, tick_brand, validate_config
+from social.runtime import State, process_inbox, tick_brand
 from social.workflow import publish
-from test_review_449r import BUDGET, dm, valid_writer
+from test_review_449r import dm, valid_writer
 
 TARGETS = {"instagram": {"accountId": "ig"}, "facebook": {"accountId": "fb", "pageId": "page"}}
 SOURCE = {"kind": "repo", "path": "public/images/x-2.webp", "blob": "b"}
@@ -211,121 +211,6 @@ class HeldDestination(unittest.TestCase):
         self.assertFalse([k for k in state["writes"] if k.endswith("/facebook")])
 
 
-def conversation(createdAt, cid="thread"):
-    return {"id": cid, "accountId": "a", "platform": "instagram", "createdAt": createdAt.isoformat()}
-
-
-class FreshConversation(unittest.TestCase):
-    """P0-2: an automatic DM reply needs positive evidence the conversation is new or host-cleared."""
-
-    def run_inbox(self, store, now, messages, started, issues):
-        api, writer = Mock(), valid_writer()
-        api.post.return_value = {"id": "sent"}
-
-        def get(path, **params):
-            if path == "/messages":
-                if params.get("conversationId") is None:
-                    return {"items": messages[:1]}  # the newest arrival in this cycle's feed
-                return {"items": [m for m in messages if m["conversationId"] == params["conversationId"]]}
-            if path.startswith("/conversations/"):
-                return conversation(started)
-            return {"items": []}
-
-        api.get.side_effect = get
-        process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, writer, BUDGET)
-        return api, writer
-
-    def test_conversation_older_than_blotato_capture_goes_to_the_host(self):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            start = (now - timedelta(minutes=15)).isoformat()
-            store.data["inboxSince"].update({"eden": start, "eden/instagram/a": start})
-            issues = Mock()
-            issues.ensure.return_value = 4
-            # Blotato imported nothing older; only the new question is retained.
-            new = dm("new", "Are you available?", now)
-            api, writer = self.run_inbox(store, now, [new], now - timedelta(days=60), issues)
-            api.post.assert_not_called()
-            writer.generate.assert_not_called()
-            issues.ensure.assert_called_once()
-
-    def test_conversation_started_after_activation_still_gets_a_reply(self):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            start = (now - timedelta(minutes=15)).isoformat()
-            store.data["inboxSince"].update({"eden": start, "eden/instagram/a": start})
-            issues = Mock()
-            api, _ = self.run_inbox(store, now, [dm("new", "Are you available?", now)], now, issues)
-            api.post.assert_called_once()
-            issues.ensure.assert_not_called()
-
-    def test_reopened_handoff_takes_the_thread_back_to_the_host(self):
-        now = datetime(2026, 11, 30, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            start = (now - timedelta(minutes=15)).isoformat()
-            store.data["inboxSince"].update({"eden": start, "eden/instagram/a": start})
-            issues, state = Mock(), {"open": True}
-            issues.ensure.return_value = 4
-            issues.open.side_effect = lambda n: state["open"]
-            # Hank closes the handoff five minutes after it opened, before the follow-up (449r4 P0).
-            closed = (now + timedelta(minutes=5)).isoformat()
-            issues.closed_at.side_effect = lambda n: None if state["open"] else closed
-            began = now - timedelta(minutes=1)
-            refund = dm("1", "I need a host about my refund", now)
-            self.run_inbox(store, now, [refund], began, issues)
-            state["open"] = False  # Hank closes the handoff
-            now += timedelta(minutes=15)
-            follow = dm("2", "How do I book?", now)
-            api, _ = self.run_inbox(store, now, [follow, refund], began, issues)
-            api.post.assert_called_once()  # host-cleared: one simple follow-up gets its answer
-            state["open"] = True  # the next day Hank reopens the same issue
-            now += timedelta(days=1)
-            again = dm("3", "Are you available?", now)
-            handoffs = issues.ensure.call_count
-            api, writer = self.run_inbox(store, now, [again, follow, refund], began, issues)
-            api.post.assert_not_called()
-            writer.generate.assert_not_called()
-            # The reopened handoff itself owns the thread: no second handoff is opened for it.
-            self.assertEqual(issues.ensure.call_count, handoffs)
-            from social.runtime import event_ref
-
-            self.assertEqual(store.data["events"][event_ref("eden", "messages", "3")]["issue"], 4)
-
-
-class ZeroContactLimit(unittest.TestCase):
-    """P0-3: contactChargeLimitCents 0 stops every automatic reply, returning contacts included."""
-
-    def test_returning_commenter_gets_no_reply_after_the_limit_is_zero(self):
-        now = datetime(2026, 11, 3, 12, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            start = (now - timedelta(minutes=15)).isoformat()
-            store.data["inboxSince"].update({"eden": start, "eden/instagram/a": start})
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            issues.ensure.return_value = 4
-            api.post.return_value = {"id": "sent"}
-            comment = dict(
-                platform="instagram",
-                accountId="a",
-                authorId="fixture-guest",
-                postId="post",
-                isAuthor=False,
-                status="posted",
-                parentCommentId=None,
-                text="How do I book?",
-            )
-            items = [comment | dict(id="1", createdAt=now.isoformat())]
-            api.get.side_effect = lambda path, **p: {"items": items if path == "/comments" else []}
-            target = {"instagram": {"accountId": "a"}}
-            process_inbox("eden", target, store, now, api, issues, writer, BUDGET)
-            self.assertEqual(api.post.call_count, 1)
-            now += timedelta(days=1)
-            items = [comment | dict(id="2", createdAt=now.isoformat())]
-            writer.generate.reset_mock()
-            process_inbox("eden", target, store, now, api, issues, writer, BUDGET | {"contactChargeLimitCents": 0})
-            self.assertEqual(api.post.call_count, 1)
-            writer.generate.assert_not_called()
-
-
 def week_batch(brand, start, targets, names, source):
     return plan(
         brand,
@@ -426,22 +311,21 @@ class DestinationCursor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
             start = (t0 - timedelta(minutes=15)).isoformat()
             store.data["inboxSince"].update({"eden": start, "eden/instagram/a": start, "eden/facebook/fb/page": start})
-            api, issues = Mock(), Mock()
-            issues.ensure.return_value = 5
+            api = Mock()
+            mail = self.enterContext(patch("social.inbox.send_email"))
             feed = {"facebook": []}
             api.get.side_effect = lambda path, **p: {
                 "items": feed.get(p.get("platform"), []) if path == "/messages" else []
             }
-            process_inbox("eden", both, store, t0, api, issues, valid_writer(), BUDGET)
+            process_inbox("eden", both, store, t0, api, "hank")
             for minutes in (15, 30):  # the Page lookup fails: Facebook is left out of these cycles
                 process_inbox(
-                    "eden", {"instagram": both["instagram"]}, store, t0 + timedelta(minutes=minutes), api, issues,
-                    valid_writer(), BUDGET,
+                    "eden", {"instagram": both["instagram"]}, store, t0 + timedelta(minutes=minutes), api, "hank",
                 )
             feed["facebook"] = [question]
-            process_inbox("eden", both, store, t0 + timedelta(minutes=45), api, issues, valid_writer(), BUDGET)
-            issues.ensure.assert_called_once()
-            self.assertEqual(len(store.data["events"]), 1)
+            process_inbox("eden", both, store, t0 + timedelta(minutes=45), api, "hank")
+            mail.assert_called_once()
+            self.assertEqual(len(store.data["inboxSeen"]), 1)
 
 
 class PartialDigest(unittest.TestCase):
@@ -519,64 +403,6 @@ class UpstreamPhoto(unittest.TestCase):
         check = source_checker("eden", {"edenRepo": str(clone)})
         self.assertNotEqual(check({"source": source}), "ok")
         self.assertTrue(check.failed)
-
-
-class OverdueReplyAlert(unittest.TestCase):
-    """P1-4: an unresolved reply whose issue could not be opened is alerted on a later tick."""
-
-    def test_issue_is_retried_after_github_recovers(self):
-        sent = datetime(2026, 12, 1, 12, tzinfo=CT)
-        row = dict(brand="eden", kind="messages", platform="instagram", time=sent.isoformat(), status="queued", id="m")
-        state = {"writes": {}, "events": {"r": row}}
-        store, api, issues = Mock(data=state), Mock(), Mock()
-        api.get.return_value = {"status": "pending"}
-        issues.ensure.side_effect = RuntimeError("GitHub operation failed")
-        with self.assertRaises(RuntimeError):
-            audit_delivery("eden", store, sent + timedelta(days=2), api, issues)
-        self.assertEqual(row["status"], "unresolved")
-        issues.ensure.side_effect = None
-        issues.ensure.return_value = 8
-        audit_delivery("eden", store, sent + timedelta(days=2, minutes=15), api, issues)
-        issues.ensure.assert_called()
-        self.assertEqual(row["issue"], 8)
-
-
-class MonthEndBilling(unittest.TestCase):
-    """P1-5: billing periods anchored on the 29th, 30th or 31st are accepted and roll over correctly."""
-
-    def test_month_end_days_validate(self):
-        for day in (29, 30, 31):
-            cfg = valid_cfg()
-            cfg["blotato"]["billingPeriodDay"] = day
-            validate_config(cfg)
-
-    def test_period_start_follows_the_month_end_anchor(self):
-        from social.runtime import period_start
-
-        cases = [
-            (31, date(2027, 2, 28), date(2027, 2, 28)),
-            (31, date(2027, 3, 15), date(2027, 2, 28)),
-            (31, date(2027, 3, 31), date(2027, 3, 31)),
-            (31, date(2027, 4, 30), date(2027, 4, 30)),
-            (30, date(2028, 2, 29), date(2028, 2, 29)),
-            (30, date(2028, 3, 29), date(2028, 2, 29)),
-            (29, date(2027, 1, 28), date(2026, 12, 29)),
-            (1, date(2027, 1, 1), date(2027, 1, 1)),
-        ]
-        for day, today, expected in cases:
-            now = datetime.combine(today, datetime.min.time(), UTC) + timedelta(hours=12)
-            self.assertEqual(period_start(now, day), expected, (day, today))
-
-
-class BudgetValidation(unittest.TestCase):
-    """P1-6: the negative-budget test starts from a valid config and changes only the budget."""
-
-    def test_negative_contact_limit_alone_is_rejected(self):
-        cfg = valid_cfg()
-        validate_config(cfg)
-        cfg["blotato"]["contactChargeLimitCents"] = -1
-        with self.assertRaisesRegex(ValueError, "Blotato contact budget"):
-            validate_config(cfg)
 
 
 class ActivationRunbook(unittest.TestCase):

@@ -4,15 +4,14 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from social import cli
-from social.claude import HAIKU, SONNET, RunLimit
-from social.inbox import BOOKING
+from social.claude import SONNET, RunLimit
 from social.planner import CT, plan
-from social.runtime import State, process_inbox, tick_brand, weekly
+from social.runtime import State, tick_brand, weekly
 
 IG = {"accountId": "<eden-instagram>", "name": "@stayeden"}  # a resolved destination (449r2 P0-1)
 
@@ -43,40 +42,6 @@ class AuthoringPath(unittest.TestCase):
         self.assertEqual(self.writer.generate.call_args.args[0], SONNET)
         self.assertIn(composed[0], self.issues.ensure.call_args.args[1])
         self.api.post.assert_not_called()
-
-    def test_inbox_haiku_after_routing_only_and_unsafe_output_handed_off(self):
-        now = datetime(2026, 11, 30, 18, tzinfo=UTC)
-        targets = {"instagram": {"accountId": "account"}}
-        template = dict(
-            platform="instagram",
-            accountId="account",
-            postId="post",
-            isAuthor=False,
-            status="posted",
-            createdAt=now.isoformat(),
-        )
-        # Three different guests (Blotato reports each commenter's authorId).
-        records = [
-            template | dict(id="1", authorId="guest-1", text="Are you available on 12/20/2026?"),
-            template | dict(id="2", authorId="guest-2", text="What time is check-in?"),
-            template | dict(id="3", authorId="guest-3", text="Where are you located?"),
-        ]
-        # The feed lists the three questions; none has a reply under it (Blotato's parentCommentId filter).
-        self.api.get.side_effect = lambda path, **p: {
-            "items": records if path == "/comments" and "parentCommentId" not in p else []
-        }
-        self.api.post.return_value = {"id": "accepted"}
-        self.writer.generate.side_effect = ["Happy to help! " + BOOKING, "We confirm your dates."]
-        for brand in ("eden", "acacia"):
-            self.store.data["inboxSince"][brand + "/instagram/account"] = (now - timedelta(hours=1)).isoformat()
-            process_inbox(brand, targets, self.store, now, self.api, self.issues, self.writer, self.cfg["blotato"])
-        self.assertEqual(self.writer.generate.call_count, 2)
-        for call in self.writer.generate.call_args_list:
-            self.assertEqual(call.args[0], HAIKU)
-            self.assertNotIn("12/20/2026", str(call))
-        self.api.post.assert_called_once()
-        self.assertEqual(self.api.post.call_args.args[1]["text"], "Happy to help! " + BOOKING)
-        self.assertEqual(self.issues.ensure.call_count, 5)
 
     def test_limit_escapes_stage_handler(self):
         with (

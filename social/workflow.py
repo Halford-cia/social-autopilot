@@ -200,4 +200,4 @@ def publish(
                     writes[key]["status"] = "accepted"
             save()
     if differs:
-        return "destinations"
+        return differs

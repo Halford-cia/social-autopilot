@@ -6,11 +6,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from social.api import RemoteError
 from social.planner import CT, identity, plan, preview
 from social.runtime import State, process_inbox
 from social.workflow import publish
-from test_review_449r import BUDGET, dm, valid_writer
+from test_review_449r import dm
 from test_review_449r2 import PHOTO, TARGETS, Ticks, dests, sunday, valid_cfg
 
 
@@ -160,95 +159,6 @@ class LateChangeAfterSubmission(unittest.TestCase):
         self.assertEqual(state["writes"]["eden/2026-12-14/instagram"]["status"], "expired")
 
 
-def comment(cid, text, stamp, parent=None):
-    return dict(
-        id=cid,
-        platform="instagram",
-        accountId="a",
-        authorId="fixture-guest",
-        postId="post",
-        isAuthor=False,
-        status="posted",
-        parentCommentId=parent,
-        text=text,
-        createdAt=stamp.isoformat(),
-    )
-
-
-class CommentThread(unittest.TestCase):
-    """P0-2: a public question is not answered when its thread holds a clarification or a handoff."""
-
-    def run_inbox(self, feed, replies):
-        now = datetime(2026, 11, 30, 12, 50, tzinfo=CT)
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            store.data["inboxSince"]["eden/instagram/a"] = (now - timedelta(hours=1)).isoformat()
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            issues.ensure.side_effect = lambda title, body: 10 + issues.ensure.call_count
-            issues.open.return_value = True
-            api.post.return_value = {"id": "sent"}
-
-            def get(path, **params):
-                if path == "/comments" and "parentCommentId" in params:
-                    if isinstance(replies, Exception):
-                        raise replies
-                    return {"items": [c for c in replies if c["parentCommentId"] == params["parentCommentId"]]}
-                return {"items": feed if path == "/comments" else []}
-
-            api.get.side_effect = get
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, writer, BUDGET)
-            return api, issues, writer
-
-    def thread(self):
-        t = datetime(2026, 11, 30, 12, 5, tzinfo=CT)
-        parent = comment("P", "Are you available?", t)
-        child = comment("C", "Actually I need help with a refund for my last stay", t + timedelta(minutes=45), "P")
-        return parent, child
-
-    def test_refund_clarification_under_the_question_stops_the_reply(self):
-        parent, child = self.thread()
-        for feed in ([child, parent], [parent, child]):
-            api, issues, writer = self.run_inbox(feed, [child])
-            api.post.assert_not_called()
-            writer.generate.assert_not_called()
-            issues.ensure.assert_called()
-
-    def test_unreadable_replies_keep_the_thread_with_the_host(self):
-        parent, _ = self.thread()
-        api, issues, writer = self.run_inbox([parent], RemoteError(503))
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()
-
-    def test_open_handoff_in_the_thread_holds_the_question_even_with_no_listed_reply(self):
-        now = datetime(2026, 11, 30, 12, 50, tzinfo=CT)
-        parent = comment("P", "Are you available?", now - timedelta(minutes=3))
-        child = comment("C", "Actually I need help with a refund", now - timedelta(minutes=2), "P")
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            store.data["inboxSince"]["eden/instagram/a"] = (now - timedelta(hours=1)).isoformat()
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            issues.ensure.return_value = 21
-            issues.open.return_value = True
-            api.post.return_value = {"id": "sent"}
-            feed = {"items": [child]}
-            api.get.side_effect = lambda path, **p: (
-                {"items": []} if "parentCommentId" in p else feed if path == "/comments" else {"items": []}
-            )
-            target = {"instagram": {"accountId": "a"}}
-            process_inbox("eden", target, store, now, api, issues, writer, BUDGET)  # the reply is handed off
-            feed = {"items": [parent]}  # the question arrives late; the guest's reply is no longer listed
-            process_inbox("eden", target, store, now + timedelta(minutes=5), api, issues, writer, BUDGET)
-            api.post.assert_not_called()
-            writer.generate.assert_not_called()
-            from social.runtime import event_ref
-
-            self.assertEqual(store.data["events"][event_ref("eden", "comments", "P")]["issue"], 21)
-
-    def test_control_a_question_with_no_replies_gets_one_answer(self):
-        parent, _ = self.thread()
-        api, issues, _ = self.run_inbox([parent], [])
-        api.post.assert_called_once()
-        self.assertEqual(api.post.call_args.args[1]["parentCommentId"], "P")
-
-
 def legacy_batch(start):
     """A round-two batch: destinations stored as name strings, no IDs."""
     batch = plan("eden", start, lambda _: dict(PHOTO), TARGETS)
@@ -341,23 +251,12 @@ class ReplacementPageInbox(unittest.TestCase):
     """P1-3: a different Page starts its own inbox; the same Page recovering keeps its cursor."""
 
     def run_inbox(self, store, now, dest, messages, page):
-        api, issues, writer = Mock(), Mock(), valid_writer()
-        api.post.return_value = {"id": "sent"}
-        issues.ensure.return_value = 3
-
-        def get(path, **params):
-            if path == "/messages":
-                if params.get("conversationId"):
-                    return {"items": [m for m in messages if m["conversationId"] == params["conversationId"]]}
-                return {"items": messages}
-            if path.startswith("/conversations/"):
-                m = messages[0]
-                return {"id": m["conversationId"], "accountId": "fb", "platform": "facebook", "createdAt": m["createdAt"]}
-            return {"items": []}
-
-        api.get.side_effect = get
-        process_inbox("eden", {"facebook": dest}, store, now, api, issues, writer, BUDGET)
-        return api
+        api = Mock()
+        api.get.side_effect = lambda path, **params: {"items": messages if path == "/messages" else []}
+        with patch("social.inbox.send_email") as mail:
+            process_inbox("eden", {"facebook": dest}, store, now, api, "hank")
+        api.post.assert_not_called()
+        return mail
 
     def question(self, page):
         q = dm("q-" + page, "Are you available?", datetime(2026, 12, 7, 9, 30, tzinfo=CT), "thread-" + page)
@@ -369,20 +268,20 @@ class ReplacementPageInbox(unittest.TestCase):
         self.run_inbox(store, datetime(2026, 12, 7, 8, tzinfo=CT), old, [], "pageA")
         return old
 
-    def test_new_page_does_not_answer_a_question_from_before_its_approval(self):
+    def test_new_page_does_not_notify_for_a_question_from_before_its_approval(self):
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
             self.setup_old_page(store)
             new = {"accountId": "fb", "pageId": "pageB"}
             q = [self.question("pageB")]
             for now in (datetime(2026, 12, 7, 12, tzinfo=CT), datetime(2026, 12, 7, 12, 15, tzinfo=CT)):
-                api = self.run_inbox(store, now, new, q, "pageB")
-                api.post.assert_not_called()
+                mail = self.run_inbox(store, now, new, q, "pageB")
+                mail.assert_not_called()
 
     def test_same_page_recovering_from_an_outage_keeps_its_cursor(self):
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
             old = self.setup_old_page(store)
-            api = self.run_inbox(store, datetime(2026, 12, 7, 12, 15, tzinfo=CT), old, [self.question("pageA")], "pageA")
-            api.post.assert_called_once()
+            mail = self.run_inbox(store, datetime(2026, 12, 7, 12, 15, tzinfo=CT), old, [self.question("pageA")], "pageA")
+            mail.assert_called_once()
 
 
 class FirstDigest(unittest.TestCase):
@@ -429,23 +328,6 @@ class FirstDigest(unittest.TestCase):
             reports = self.digests(run)
             self.assertEqual(len(reports), 1)
             self.assertIn("Partial", reports[0])
-
-
-class NegativeBudgetAssertion(unittest.TestCase):
-    """P1-5: the 449r negative-budget test fails when the contact validator is removed."""
-
-    def test_original_test_detects_a_missing_validator(self):
-        import test_review_449r
-
-        case = test_review_449r.ContactBudget("test_example_config_sets_an_explicit_contact_budget")
-        with patch("social.runtime.validate_contact_limits", lambda limits: None):
-            result = unittest.TestResult()
-            case.run(result)
-        self.assertEqual(len(result.failures) + len(result.errors), 1)
-        # And it passes with the validator in place.
-        result = unittest.TestResult()
-        test_review_449r.ContactBudget("test_example_config_sets_an_explicit_contact_budget").run(result)
-        self.assertTrue(result.wasSuccessful())
 
 
 if __name__ == "__main__":

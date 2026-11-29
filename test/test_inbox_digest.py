@@ -2,61 +2,9 @@ import unittest
 from datetime import datetime, timezone
 
 from social.digest import digest
-from social.inbox import classify, route
 
 NOW = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
 TARGET = {"accountId": "a", "pageId": "p"}
-
-
-class Inbox(unittest.TestCase):
-    def test_simple_only(self):
-        for s in ["Are you available?", "How do I book?", "Where are you located?"]:
-            self.assertTrue(classify(s))
-        for s in [
-            "How do I book and cancel?",
-            "What time is check-in?",
-            "Where is my refund?",
-            "Can I get a discount?",
-            "Where are you located? Our door code is 1234",
-        ]:
-            self.assertIsNone(classify(s))
-
-    def test_acacia_never_replies_even_to_easy_questions(self):
-        msg = dict(
-            direction="incoming",
-            status="delivered",
-            text="How do I book?",
-            id="m",
-            senderId="guest",
-            recipientId="p",
-            platform="facebook",
-            createdAt=NOW.isoformat(),
-        )
-        self.assertEqual(route("acacia", "messages", msg, TARGET, NOW)[0], "draft")
-        action, body = route("eden", "messages", msg, TARGET, NOW)
-        self.assertEqual(action, "send")
-        self.assertEqual(body["recipientId"], "guest")
-        for changes in [dict(payload={"selection": {}}), dict(recipientId="wrong"), dict(text="Refund?")]:
-            self.assertNotEqual(route("eden", "messages", msg | changes, TARGET, NOW)[0], "send")
-        self.assertEqual(
-            route("eden", "messages", msg | {"direction": "outgoing"}, TARGET, NOW)[0], "ignore"
-        )
-
-    def test_no_reply_to_nested_comments_or_other_account(self):
-        c = dict(
-            status="posted",
-            platform="instagram",
-            accountId="a",
-            postId="z",
-            id="c",
-            isAuthor=False,
-            parentCommentId=None,
-            text="Where are you located?",
-            createdAt=NOW.isoformat(),
-        )
-        for update in [dict(parentCommentId="nested"), dict(accountId="other"), dict(isAuthor=True)]:
-            self.assertNotEqual(route("eden", "comments", c | update, {"accountId": "a"}, NOW)[0], "send")
-        self.assertEqual(route("eden", "comments", c, {"accountId": "a"}, NOW)[1]["parentCommentId"], "c")
 
 
 class Digest(unittest.TestCase):
@@ -103,3 +51,17 @@ class Digest(unittest.TestCase):
         )
         self.assertIn("Post-attributed follows: 6 (2/3", report)
         self.assertIn("Follower change: unavailable", report)
+
+
+    def test_delayed_publication_with_a_receipt_counts_once(self):
+        url = "https://www.instagram.com/p/fixture/"
+        row = {
+            "id": "p", "platform": "instagram", "account": {"id": "ig"},
+            "postTime": "2026-11-25T15:00:00Z",
+            "state": {"type": "published", "postUrl": url, "analytics": {"latest": {"metrics": {"reachCount": "20"}}}},
+        }
+        # The slot was Tuesday. The provider published the same post on Wednesday.
+        report = digest("eden", "2026-11-23", {"instagram": {"accountId": "ig"}}, [row],
+                        published={"instagram": [url]})
+        self.assertIn("20 (1/1", report)
+        self.assertNotIn("Partial", report)

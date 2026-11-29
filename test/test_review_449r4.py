@@ -5,14 +5,14 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import patch
 
-from test_review_449r import BUDGET, dm, valid_writer
+from test_review_449r import dm
 from test_review_449r2 import Ticks, dests, sunday, valid_cfg
 from test_review_449r3 import blotato, sent_to, slots, titles
 
-from social.planner import CT, identity, preview
-from social.runtime import State, event_ref, inbox_key, process_inbox
+from social.planner import identity, preview
+from social.runtime import State
 
 FIXTURES = Path(__file__).parent / "fixtures"
 APPROVER = 123
@@ -20,68 +20,6 @@ APPROVER = 123
 
 def approve(run, number, batch):
     run.comments[number] = [{"user": {"id": APPROVER}, "body": "/approve " + identity(batch), "edited": False}]
-
-
-def outgoing(mid, text, stamp, conversation="thread"):
-    """A message the host typed in Blotato's inbox (or the Instagram app), not one the Mini sent."""
-    return dm(mid, text, stamp, conversation) | dict(direction="outgoing", senderId="stay-eden-account")
-
-
-class LaterHostMessage(unittest.TestCase):
-    """P0: a closed handoff clears only the history the host resolved, not what the host wrote later."""
-
-    DAY = datetime(2026, 11, 30, tzinfo=CT)
-
-    def run_day(self, host_wrote_again):
-        at = lambda h, m=0: self.DAY.replace(hour=h, minute=m)
-        conversation = [dm("m1", "We need to change our reservation dates", at(8))]
-        reply = outgoing("h1", "Done, your new dates are set.", at(8, 30))
-        later = outgoing("h2", "When can we talk about the guest's refund?", at(10))
-        question = dm("m2", "Are you available?", at(12, 10))
-        closed = at(9).isoformat()  # Hank closed the handoff after resolving the change
-        timeline = [(at(8), [conversation[0]]), (at(8, 30), [reply])]
-        if host_wrote_again:
-            timeline.append((at(10), [later]))
-        timeline.append((at(12, 10), [question]))
-        with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            dest = {"accountId": "a"}
-            start = at(7).isoformat()
-            key = inbox_key("eden", "instagram", dest)
-            store.data["inboxSince"][key] = store.data.setdefault("activated", {})[key] = start
-            api, issues, writer = Mock(), Mock(), valid_writer()
-            api.post.return_value = {"id": "sent"}
-            issues.ensure.return_value = 7
-            now = {"t": at(8)}
-            issues.open.side_effect = lambda n: now["t"] < at(9)
-            issues.closed_at.side_effect = lambda n: None if now["t"] < at(9) else closed
-
-            def visible():
-                return [m for when, ms in timeline if when <= now["t"] for m in ms]
-
-            def get(path, **params):
-                if path.startswith("/conversations/"):
-                    return {"id": "thread", "accountId": "a", "platform": "instagram", "createdAt": at(8).isoformat()}
-                if path == "/messages":
-                    return {"items": sorted(visible(), key=lambda m: m["createdAt"], reverse=True)}
-                return {"items": []}
-
-            api.get.side_effect = get
-            for tick in (at(8), at(9, 15), at(10, 15), at(10, 30), at(12, 15)):
-                now["t"] = tick
-                process_inbox("eden", {"instagram": dest}, store, tick, api, issues, writer, BUDGET)
-            return api, writer, store
-
-    def test_host_follow_up_after_the_closed_handoff_keeps_the_question_with_the_host(self):
-        api, writer, store = self.run_day(host_wrote_again=True)
-        api.post.assert_not_called()
-        writer.generate.assert_not_called()  # no Haiku call either
-        self.assertEqual(store.data["events"][event_ref("eden", "messages", "m2")]["status"], "human")
-
-    def test_control_a_simple_question_after_the_resolved_history_gets_one_answer(self):
-        api, writer, _ = self.run_day(host_wrote_again=False)
-        api.post.assert_called_once()
-        writer.generate.assert_called_once()  # one Haiku call for the one answer
-        self.assertEqual(api.post.call_args.args[1]["recipientId"], "guest")
 
 
 class PreviousRender(unittest.TestCase):
@@ -179,6 +117,7 @@ class LegacyCursorOwner(unittest.TestCase):
         monday = sunday() + timedelta(days=1)
         question = facebook_dm("q", page, monday.replace(hour=9, minute=30), "thread-" + page)
         clock = with_inbox(api, [question])
+        mail = self.enterContext(patch("social.inbox.send_email"))
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
             run = Ticks(self, store, cfg, api)
             run.approve(sunday())  # this week's preview, Page A, approved
@@ -200,28 +139,20 @@ class LegacyCursorOwner(unittest.TestCase):
             for t in (monday.replace(hour=12, minute=15), monday.replace(hour=12, minute=30)):
                 clock["now"] = t
                 run.tick(t)
-            return [c for c in api.post.call_args_list if c.args[0] == "/messages"]
+            self.assertTrue(all(call.args[0] == "/posts" for call in api.post.call_args_list))
+            return mail.call_args_list
 
     def test_replacement_page_does_not_inherit_the_old_pages_inbox_start(self):
         self.assertEqual(self.upgrade("page2"), [])
 
     def test_control_the_same_page_keeps_its_cursor_through_the_upgrade(self):
-        replies = self.upgrade("page")
-        self.assertEqual(len(replies), 1)
-        self.assertEqual(replies[0].args[1]["target"]["pageId"], "page")
+        notes = self.upgrade("page")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("thread-page", notes[0].args[2])
 
 
 class CloseTimeAndOwner(unittest.TestCase):
     """Edges of the P0 and P1-2 fixes."""
-
-    def test_github_close_time_in_utc_z_form_is_read(self):
-        from social.runtime import handoffs_closed_at
-
-        issues = Mock()
-        issues.closed_at.side_effect = {7: "2026-11-30T15:00:00Z", 8: "2026-11-30T16:30:00Z"}.get
-        self.assertEqual(handoffs_closed_at(issues, [7, 8]), datetime(2026, 11, 30, 10, 30, tzinfo=CT))
-        issues.closed_at.side_effect = lambda n: None  # reopened in between: no clearance
-        self.assertIsNone(handoffs_closed_at(issues, [7]))
 
     def test_a_round_two_confirmation_without_ids_starts_every_inbox_fresh(self):
         from social.runtime import adopt_legacy_cursors

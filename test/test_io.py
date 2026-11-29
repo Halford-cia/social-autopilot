@@ -29,6 +29,16 @@ class Transport(unittest.TestCase):
         self.assertNotIn("blotato-api-key", two.args[2])
         self.assertEqual(two.args[3], b"sanitized")
 
+    def test_blotato_writes_only_feed_posts_or_upload_tickets(self):
+        send = Mock()
+        client = Blotato("fixture", send)
+        for path in ("/comments", "/messages", "/reviews", "/comments/c/reply"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                client.post(path, {"text": "fixture"})
+        send.assert_not_called()
+        client.post("/posts", {"post": {}})
+        send.assert_called_once()
+
     def test_cursor_repetition_fails(self):
         get = Mock(return_value={"items": [1], "cursor": "same"})
         with self.assertRaises(ValueError):
@@ -65,10 +75,10 @@ class Operational(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_config(cfg)
 
-    def test_handoff_before_cursor_moves_and_no_raw_message_in_state(self):
+    def test_notification_before_cursor_moves_and_no_raw_message_in_state(self):
         with tempfile.TemporaryDirectory() as tmp, State(Path(tmp)) as store:
-            api, issues = Mock(), Mock()
-            issues.ensure.return_value = 7
+            api = Mock()
+            mail = self.enterContext(patch("social.inbox.send_email"))
             now = datetime.now(timezone.utc)
             store.data["inboxSince"]["eden/instagram/a"] = "2026-01-01T00:00:00+00:00"
             row = dict(
@@ -83,9 +93,9 @@ class Operational(unittest.TestCase):
                 parentCommentId=None,
             )
             api.get.side_effect = lambda path, **params: {"items": [row] if path == "/comments" else []}
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, Mock())
-            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, issues, Mock())
-            self.assertEqual(issues.ensure.call_count, 1)
+            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, "hank")
+            process_inbox("eden", {"instagram": {"accountId": "a"}}, store, now, api, "hank")
+            mail.assert_called_once()
             api.post.assert_not_called()
-            self.assertNotIn(row["text"], str(issues.ensure.call_args))
+            self.assertIn(row["text"], mail.call_args.args[2])
             self.assertNotIn(row["text"], json.dumps(store.data))
