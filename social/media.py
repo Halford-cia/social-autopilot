@@ -258,6 +258,11 @@ def sanitize(data, brand, inspect=visual_check, faces=None):
 
 
 CC = "https://api.companycam.com/v2"
+DEFAULT_PERMISSION_TAG = "Photo OK"
+
+
+def photo_permission_tag(config):
+    return config["brands"]["acacia"].get("photoPermissionTag", DEFAULT_PERMISSION_TAG)
 
 
 def companycam(key, fetch):
@@ -268,6 +273,8 @@ def companycam(key, fetch):
         n = 1
         while True:
             batch = page(path, page=n, per_page=100, **filters)
+            if not isinstance(batch, list):
+                raise RemoteError()
             yield from batch
             if len(batch) < 100:
                 break
@@ -281,7 +288,26 @@ def photo_version(photo):
     return f"{photo.get('updated_at')}/{photo.get('hash')}"
 
 
-def company_photos(key, fetch=request, *, sources=False):
+def project_permission(rows, project_id, permission_tag):
+    """Only a label on the source project records the customer's permission."""
+    if not project_id.isascii() or not project_id.isdecimal() or project_id.startswith("0"):
+        return "held"
+    if not isinstance(permission_tag, str) or not permission_tag.strip():
+        return "held"
+    wanted = permission_tag.strip().lower()
+    try:
+        for label in rows("/projects/" + project_id + "/labels"):
+            if not isinstance(label, dict):
+                continue
+            value = label.get("value") or label.get("display_value")
+            if isinstance(value, str) and value.strip().lower() == wanted:
+                return "ok"
+    except RemoteError as exc:
+        return "held" if exc.status in (404, 410) else "retry"
+    return "held"
+
+
+def company_photos(key, fetch=request, *, sources=False, permission_tag=DEFAULT_PERMISSION_TAG):
     _, rows = companycam(key, fetch)
     tags = {tag_value(t): t["id"] for t in rows("/tags")}
     if not {"after", "drone"} <= tags.keys():
@@ -292,18 +318,28 @@ def company_photos(key, fetch=request, *, sources=False):
             continue
         photo["tags"] = list(rows("/photos/" + photo_id + "/tags"))
         if url := candidate_url(photo):
-            # The source ID and version stay in the private ledger, never in the preview.
-            yield (url, {"kind": "companycam", "id": photo_id, "version": photo_version(photo)}) if sources else url
+            project_id = str(photo.get("project_id", ""))
+            if project_permission(rows, project_id, permission_tag) != "ok":
+                continue
+            # Bind the approved pixels to this job. Only the private ledger keeps these IDs.
+            source = {
+                "kind": "companycam",
+                "id": photo_id,
+                "project_id": project_id,
+                "version": photo_version(photo),
+            }
+            yield (url, source) if sources else url
 
 
-def recheck_company(source, key, fetch=request):
-    """Before each submission: is the photo still tagged, public, active and unchanged?
+def recheck_company(source, key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG):
+    """Before submission, verify the photo and fresh permission on the same job.
 
     "held" means withdrawn or changed (a replacement needs a new preview). "retry" means
     CompanyCam could not answer now; nothing is submitted this cycle.
     """
     photo_id = str(source.get("id", ""))
-    if source.get("kind") != "companycam" or not photo_id.isdecimal():
+    project_id = source.get("project_id")
+    if source.get("kind") != "companycam" or not photo_id.isdecimal() or not project_id:
         return "held"
     page, rows = companycam(key, fetch)
     try:
@@ -317,7 +353,9 @@ def recheck_company(source, key, fetch=request):
         return "retry"
     if str(photo.get("id")) != photo_id or photo_version(photo) != source.get("version"):
         return "held"
-    return "ok" if candidate_url(photo) else "held"
+    if str(photo.get("project_id")) != project_id or not candidate_url(photo):
+        return "held"
+    return project_permission(rows, project_id, permission_tag)
 
 
 def recheck_repo(source, repo):
@@ -329,7 +367,9 @@ def recheck_repo(source, repo):
 
 
 def media_picker(brand, config, api, company_key=None):
-    photos = company_photos(company_key, sources=True) if brand == "acacia" else None
+    photos = None
+    if brand == "acacia":
+        photos = company_photos(company_key, sources=True, permission_tag=photo_permission_tag(config))
     if brand == "eden":
         # Select from current upstream main, never a stale local ref; a failed fetch raises.
         refresh_repo(config["edenRepo"])

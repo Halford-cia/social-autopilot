@@ -294,6 +294,7 @@ class WithdrawnPhoto(unittest.TestCase):
         return (
             dict(
                 id="7",
+                project_id="701",
                 status="active",
                 processing_status="processed",
                 internal=False,
@@ -306,6 +307,8 @@ class WithdrawnPhoto(unittest.TestCase):
 
     def fetcher(self, photo, tags):
         def fetch(method, url, headers):
+            if "/projects/701/labels" in url:
+                return [{"value": "photo ok"}]
             if "/photos/7/tags" in url:
                 return tags
             if "/photos/7" in url:
@@ -315,7 +318,7 @@ class WithdrawnPhoto(unittest.TestCase):
         return fetch
 
     def test_recheck_holds_untagged_internal_or_changed_photos(self):
-        source = {"kind": "companycam", "id": "7", "version": "10/abc"}
+        source = {"kind": "companycam", "id": "7", "project_id": "701", "version": "10/abc"}
         both = [{"value": "after"}, {"value": "drone"}]
         self.assertEqual(recheck_company(source, "k", self.fetcher(self.photo(), both)), "ok")
         for photo, tags in [
@@ -371,6 +374,7 @@ class WithdrawnPhoto(unittest.TestCase):
         audit_delivery("eden", store, datetime(2026, 11, 28, tzinfo=UTC), api, issues)
         self.assertEqual(issues.ensure.call_count, 2)
         self.assertTrue(all("withdrawn or changed" in c.args[1] for c in issues.ensure.call_args_list))
+        self.assertTrue(all("customer permission" not in c.args[1] for c in issues.ensure.call_args_list))
 
 
 def git_repo(tmp, files):

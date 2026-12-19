@@ -8,6 +8,7 @@
   "brands": {
     "acacia": {
       "autoPublish": false,
+      "photoPermissionTag": "Photo OK",
       "targets": {
         "instagram": {
           "accountId": "<acacia-instagram>"

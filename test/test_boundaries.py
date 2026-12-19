@@ -58,10 +58,13 @@ class Boundaries(unittest.TestCase):
                 self.assertIn("tag_ids=2", url)
                 return [
                     dict(
-                        id=str(i), uris=[dict(type="original", uri=f"https://static.companycam.com/{i}.jpg")]
+                        id=str(i), project_id="701",
+                        uris=[dict(type="original", uri=f"https://static.companycam.com/{i}.jpg")]
                     )
                     for i in [3, 4]
                 ]
+            if "/projects/701/labels?" in url:
+                return [{"value": "photo ok"}]
             return [{"value": "drone"}] if "/3/tags?" in url else [{"value": "drone"}, {"value": "after"}]
 
         self.assertEqual(list(company_photos("mock", fetch)), ["https://static.companycam.com/4.jpg"])

@@ -10,7 +10,7 @@ from .api import RemoteError, pages, secret
 from .claude import RunLimit, validate_limits
 from .digest import bounds, digest
 from .inbox import inbox_key, process_inbox
-from .media import media_picker, recheck_company, recheck_repo
+from .media import media_picker, photo_permission_tag, recheck_company, recheck_repo
 from .planner import (
     BRANDS,
     CT,
@@ -229,6 +229,12 @@ def audit_delivery(brand, store, now, api, issues):
             note = DELIVERY_NOTES.get(row["status"])
             if isinstance(note, dict):
                 note = note.get(row.get("reason"), "Not submitted. Check this row in Blotato.")
+                if brand == "acacia" and row.get("reason") == "source":
+                    note = (
+                        "The Mini held this post because it could not verify the original photo, job or "
+                        "customer permission. Check the photo tags and the project label in CompanyCam. "
+                        "Prepare any replacement in a new preview."
+                    )
             row["issue"] = notice(
                 issues,
                 key + " · check delivery",
@@ -254,7 +260,10 @@ def source_checker(brand, cfg):
             if brand == "acacia" and origin.get("kind") == "companycam":
                 if "k" not in keys:
                     keys["k"] = secret("COMPANYCAM_API_KEY")
-                return recheck_company(origin, keys["k"])
+                verdict = recheck_company(origin, keys["k"], permission_tag=photo_permission_tag(cfg))
+                if verdict == "retry":
+                    recheck.failed.append("CompanyCam")
+                return verdict
             if brand == "eden" and origin.get("kind") == "repo":
                 if "fetched" not in keys:
                     keys["fetched"] = False
@@ -367,10 +376,17 @@ def prior_legacy_approvals(original, combined, state):
         return
     candidates = {}
 
+    def subsets(feeds):
+        for size in range(1, len(feeds) + 1):
+            yield from combinations(feeds, size)
+
     def collect(targets, shown):
-        for size in range(1, len(targets) + 1):
-            for feeds in combinations(targets, size):
-                earlier = replacement(original, {p: targets[p] for p in feeds}, shown, legacy=True)
+        # A disconnected feed was still configured in the approved preview. Its IDs
+        # count toward the token, but only verified destinations can own a post.
+        for feeds in subsets(targets):
+            configured = {p: targets[p] for p in feeds}
+            for verified in subsets(configured.keys() & shown.keys()):
+                earlier = replacement(original, configured, {p: shown[p] for p in verified}, legacy=True)
                 token = identity(earlier)
                 if token in wanted:
                     candidates[token] = earlier
