@@ -59,7 +59,9 @@ class Recovery(unittest.TestCase):
                 targets["instagram"]["accountId"] = held_id
                 run.tick(sunday() - timedelta(weeks=1))
                 targets["instagram"]["accountId"] = "ig"
-            record = store.data["batches"][key] = {"batch": original}
+            # c479bc6 opened the weekly issue in its own (older) wording when it saved the draft.
+            number = run.issues.ensure("Social · Stay Eden · approve " + original["week"], preview(original))
+            record = store.data["batches"][key] = {"batch": original, "issue": number}
             run.approve(sunday())
             run.tick(times[0])
 
@@ -105,7 +107,8 @@ class Recovery(unittest.TestCase):
                 run.tick(t)
             self.assertEqual([p["post"]["target"]["pageId"] for p in sent_to(self.api, "facebook")], ["page-b"] * 4)
             self.assertEqual(sent_to(self.api, "instagram"), [])
-            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 4)
+            # One read rebuilds the overwritten correction from its issue, then one recheck per slot.
+            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 5)
             self.assertNotIn(identity(pending["batch"]), store.data["appliedApprovals"]["eden"])
             sent, unclear = delivered("eden", store, pending["batch"]["week"])
             self.assertFalse(unclear)
@@ -126,29 +129,20 @@ class Recovery(unittest.TestCase):
         run, times, earlier, pending = self.joint_correction(held_id="ig-tow")
         with State(self.root) as store:
             run.store = store
+            # Round six overwrote the only copy of the held ID; the approved issue never showed it.
             self.assertNotIn("ig-tow", store.file.read_text() + json.dumps(run.bodies))
             for slot in times[1:3]:
                 receipt = store.data["writes"][f"eden/{slot.date()}/facebook"]
                 self.assertEqual("/approve " + receipt["batch"], run.comments[earlier][0]["body"])
             run.tick(times[3] - timedelta(hours=3))
-            offers = [n for title, n in run.numbers.items() if "Facebook Page needs reapproval" in title]
-            self.assertEqual(len(offers), 1)
-            number = offers[0]
-            body = run.bodies[number]
-            self.assertIn("before the next slot", body)
-            self.assertIn("Page ID `page-b`", body)
-            self.assertNotIn("- Instagram:", body)
-            self.assertEqual(body.count(" · facebook · "), 7)
-            self.assertNotIn("automatic replies", body)
-            command = body.split("`/approve ")[1].split("`")[0]
-            self.assertNotIn(command, store.data["appliedApprovals"]["eden"])
-            self.assertNotEqual(command, identity(pending["batch"]))
+            # Round 11 deep dive: no reapproval. Page B stays on the approval Hank already gave.
+            self.assertFalse(any("needs reapproval" in title for title in run.numbers))
             self.api.post.assert_not_called()
-        return run, times, number, {"user": {"id": 123}, "body": "/approve " + command, "edited": False}, pending
+        return run, times, earlier, pending
 
-    def test_changed_held_id_offers_facebook_alone_before_the_next_slot(self):
-        run, times, number, comment, pending = self.changed_id_upgrade()
-        run.comments[number] = [comment]
+    def test_changed_held_id_keeps_page_b_on_its_original_approval(self):
+        run, times, earlier, pending = self.changed_id_upgrade()
+        run.issues.read.reset_mock()
         for slot in times[3:]:
             with State(self.root) as store:
                 run.store = store
@@ -158,31 +152,30 @@ class Recovery(unittest.TestCase):
         self.assertEqual(sent_to(self.api, "instagram"), [])
         self.assertEqual(store.data["approvedDestinations"]["eden"]["instagram"]["accountId"], "ig")
         self.assertNotIn(identity(pending["batch"]), store.data["appliedApprovals"]["eden"])
-        self.assertEqual([n for title, n in run.numbers.items() if "needs reapproval" in title], [number])
+        self.assertGreaterEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 4)
+        self.assertFalse(any("needs reapproval" in title for title in run.numbers))
         sent, unclear = delivered("eden", store, pending["batch"]["week"])
         self.assertFalse(unclear)
         self.assertEqual([d["pageId"] for _, d in sent["facebook"]], ["page"] + ["page-b"] * 6)
 
-    def test_changed_held_id_requires_a_fresh_command_and_rechecks_it_until_joint_approval(self):
-        run, times, number, comment, pending = self.changed_id_upgrade()
+    def test_changed_held_id_rechecks_the_original_command_until_joint_approval(self):
+        run, times, earlier, pending = self.changed_id_upgrade()
         with State(self.root) as store:
             run.store = store
             self.cfg["brands"]["eden"]["autoPublish"] = True
             store.data["approvals"]["eden"].extend(["2099-11-16", "2099-11-23"])
             run.tick(times[3])
-            self.api.post.assert_not_called()
-            run.comments[number] = [comment]
+            self.assertEqual([p["post"]["target"]["pageId"] for p in sent_to(self.api, "facebook")], ["page-b"])
+            run.comments[earlier][0]["edited"] = True  # Hank withdraws Page B's approval
             run.tick(times[4])
-            self.assertEqual(len(sent_to(self.api, "facebook")), 1)
-            comment["edited"] = True
-            run.tick(times[5])
             self.assertEqual(len(sent_to(self.api, "facebook")), 1)
             self.assertEqual(sent_to(self.api, "instagram"), [])
             approve(run, pending["issue"], pending["batch"])
+            run.tick(times[5])
             run.tick(times[6])
-            self.assertEqual([p["post"]["target"]["pageId"] for p in sent_to(self.api, "facebook")], ["page-b"] * 2)
-            self.assertEqual([p["post"]["accountId"] for p in sent_to(self.api, "instagram")], ["ig-two"])
-            self.assertEqual(store.data["writes"][f"eden/{times[3].date()}/facebook"]["status"], "expired")
+            self.assertEqual([p["post"]["target"]["pageId"] for p in sent_to(self.api, "facebook")], ["page-b"] * 3)
+            self.assertEqual([p["post"]["accountId"] for p in sent_to(self.api, "instagram")], ["ig-two"] * 2)
+            self.assertEqual(store.data["writes"][f"eden/{times[4].date()}/facebook"]["status"], "expired")
 
     def test_changed_held_id_receipts_need_dated_evidence_for_attribution(self):
         _, _, _, pending = self.joint_correction(held_id="ig-tow")
@@ -194,6 +187,14 @@ class Recovery(unittest.TestCase):
             _, unclear = delivered("eden", store, pending["batch"]["week"])
             self.assertEqual(unclear, {"facebook"})
             self.api.post.assert_not_called()
+
+    def test_changed_held_id_receipts_are_attributed_once_the_correction_is_rebuilt(self):
+        run, times, _, pending = self.changed_id_upgrade()
+        with State(self.root) as store:
+            store.data.pop("destinationHistory")
+            sent, unclear = delivered("eden", store, pending["batch"]["week"])
+            self.assertFalse(unclear)
+            self.assertEqual([d["pageId"] for _, d in sent["facebook"]], ["page", "page-b", "page-b"])
 
     def test_changed_held_id_saved_in_another_week_recovers_the_exact_approval(self):
         # The earlier draft could resolve that ID, but was never approved.
@@ -209,14 +210,13 @@ class Recovery(unittest.TestCase):
             self.assertEqual(sent_to(self.api, "instagram"), [])
             self.assertFalse(any("needs reapproval" in title for title in run.numbers))
 
-    def test_changed_held_id_in_a_later_draft_cannot_bypass_a_closed_reapproval(self):
-        run, times, number, comment, _ = self.changed_id_upgrade()
+    def test_closing_the_original_issue_stops_page_b_even_when_a_later_draft_has_the_old_id(self):
+        run, times, earlier, _ = self.changed_id_upgrade()
         with State(self.root) as store:
             run.store = store
-            run.comments[number] = [comment]
             run.tick(times[3])
             self.assertEqual(len(sent_to(self.api, "facebook")), 1)
-            run.bodies[number] = ""  # Issues.read returns an empty body on closure.
+            run.bodies[earlier] = ""  # Issues.read returns an empty body on closure.
             self.cfg["brands"]["eden"]["targets"]["instagram"]["accountId"] = "ig-tow"
             run.tick(times[6] - timedelta(hours=5))  # next week's draft has the old ID
             run.tick(times[6])
@@ -233,7 +233,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(pages, ["page-b"] * 4)
             self.assertEqual(sent_to(self.api, "instagram"), [])
             self.assertEqual(store.data["approvedDestinations"]["eden"]["instagram"]["accountId"], "ig-two")
-            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 4)
+            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 5)
 
     def test_joint_approval_before_dated_history_uses_the_saved_confirmation(self):
         run, times, _, _ = self.joint_correction()

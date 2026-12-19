@@ -155,7 +155,9 @@ def b98b864_preview(batch):
     )
 
 
-def preview(batch):
+def preview(batch, token=None):
+    """The issue body for a batch. `token` is given only for a correction recovered from its issue,
+    whose applied token covers a held ID the issue never showed."""
     lines = [
         f"## {BRANDS[batch['brand']]} · week of {batch['week']}",
         "",
@@ -218,5 +220,5 @@ def preview(batch):
         else "Each caption ends with “Learn more at acaciaroofs.com.”"
     )
     return "\n".join(
-        lines + [ctas, "", f"Approve this exact week by commenting `/approve {identity(batch)}`."]
+        lines + [ctas, "", f"Approve this exact week by commenting `/approve {token or identity(batch)}`."]
     )

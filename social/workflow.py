@@ -69,7 +69,8 @@ def record_confirmation(state, brand, shown, now):
 
 def bound(shown, target):
     """The preview verified this destination and it carries the configured IDs."""
-    return isinstance(shown, dict) and bool(shown.get("name")) and all(shown.get(k) == v for k, v in target.items())
+    return (isinstance(shown, dict) and isinstance(target, dict) and bool(shown.get("name"))
+            and all(shown.get(k) == v for k, v in target.items()))
 
 
 def publish(
@@ -88,6 +89,7 @@ def publish(
     recheck=None,
     ahead=None,
     targets=None,
+    token=None,
 ):
     """Claim before sending. An unknown POST outcome needs operator reconciliation.
 
@@ -97,12 +99,13 @@ def publish(
     "retry" confirms a photo's source is still eligible and unchanged. targets: the destinations
     configured now; a platform whose configured IDs differ from the batch's is left to the
     replacement preview for the corrected destination (no ledger entry here). A row is sent once its
-    slot arrives (`ahead`, default SUBMIT_AHEAD = 0) and expires LATE_GRACE after it.
+    slot arrives (`ahead`, default SUBMIT_AHEAD = 0) and expires LATE_GRACE after it. token: the
+    applied token of a correction recovered from its issue (its held ID was never shown there).
     """
     ahead = SUBMIT_AHEAD if ahead is None else ahead
     verify_copy(batch)
     brand, week = batch["brand"], batch["week"]
-    token = identity(batch)
+    token = token or identity(batch)
     approved = any(approves(c, owner, token) for c in comments)
     prior = set(w for w in state["approvals"].get(brand, []) if w < week)
     shown = batch.get("destinations") or {}
@@ -111,7 +114,7 @@ def publish(
     # replacement preview: this one sends nothing there, and approving it confirms nothing there.
     owned = [p for p in batch["targets"] if targets is None or targets.get(p) == batch["targets"][p]]
     mine = {p: d for p, d in shown.items() if p in owned}
-    if preview(batch) != issue_body:
+    if preview(batch, token) != issue_body:
         return
     differs = set()
     if not approved:

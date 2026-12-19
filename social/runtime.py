@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 from datetime import date, datetime, time, timedelta
-from itertools import combinations
+from itertools import combinations, product
 from urllib.parse import quote
 
 from .api import RemoteError, pages, secret
@@ -26,7 +26,7 @@ from .planner import (
     verify_copy,
 )
 from .sources import check, refresh_repo
-from .workflow import LATE_GRACE, publish
+from .workflow import LATE_GRACE, bound, publish
 from .writing import write_week
 
 
@@ -317,12 +317,21 @@ def weekly(brand, cfg, store, now, api, issues, writer, resolved=None):
             raise
         except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
             drafting = exc  # Existing approvals can still dispatch if another week's draft failed.
+    applied = store.data.setdefault("appliedApprovals", {}).setdefault(brand, [])
     for week in weeks:
         record = records.get(brand + "/" + week.isoformat())
         if not record or "batch" not in record:
             continue
-        for batch, holder, title, owned in previews(brand, week.isoformat(), record, targets, resolved, store, issues):
-            publish_preview(brand, cfg, store, now, api, issues, batch, holder, title, resolved, owned)
+        # An approval applied in this pass can take over feeds from an earlier approval (a joint
+        # correction that repeats an approved feed): one more pass lets it send at this slot.
+        for _ in range(3):
+            count = len(applied)
+            for batch, holder, title, owned in list(
+                previews(brand, week.isoformat(), record, targets, resolved, store, issues)
+            ):
+                publish_preview(brand, cfg, store, now, api, issues, batch, holder, title, resolved, owned)
+            if len(applied) == count:
+                break
     if drafting is not None:
         raise drafting
 
@@ -347,8 +356,176 @@ def earlier_render(record, issues, store):
     return record["render"] == "b98b864"
 
 
-def corrected_title(batch):
-    return f"{BRANDS[batch['brand']]} · approve {batch['week']} · corrected destinations {identity(batch)[:8]}"
+def corrected_title(batch, token=None):
+    token = token or identity(batch)
+    return f"{BRANDS[batch['brand']]} · approve {batch['week']} · corrected destinations {token[:8]}"
+
+
+def token_of(holder):
+    """A saved preview's approval token. A correction recovered from its issue keeps the token Hank
+    applied: it covered a held ID that the issue never showed and no ledger kept."""
+    return holder.get("token") or identity(holder["batch"])
+
+
+def title_of(brand, week, holder, record):
+    if holder is record:
+        return BRANDS[brand] + " · approve " + week
+    feed = holder["batch"].get("reapproval")
+    if feed:  # offered only by cfa3be6; still honored if Hank approved one
+        return f"{BRANDS[brand]} · {LABELS[feed]} needs reapproval · {week} · {identity(holder['batch'])[:8]}"
+    return corrected_title(holder["batch"], holder.get("token"))
+
+
+def chain(record, legacy=False):
+    """The week's previews, oldest first: the weekly preview (unless it bound names only), the
+    corrections round six overwrote (recovered from their issues), then every saved correction.
+    Each preview names some feeds, with the configured IDs and a verified destination or held."""
+    out = ([] if legacy else [record]) + list(record.get("recovered", []))
+    for holder in saved_corrections(record):
+        out.append(holder)
+        out += [holder["reapprovals"][p] for p in sorted(holder.get("reapprovals", {}))]
+    return out
+
+
+def named(holder):
+    """{feed: configured IDs} for the feeds a preview names."""
+    scope = holder.get("scope")
+    return {p: t for p, t in holder["batch"]["targets"].items() if scope is None or p in scope}
+
+
+def changes(later, earlier, platform):
+    """A later preview changes a feed for an earlier one when it carries other configured IDs or
+    verifies another destination. Naming the feed as held with the same IDs is no change: a joint
+    correction made while Blotato could not read that feed never takes its approval away."""
+    shown = later["batch"].get("destinations", {}).get(platform)
+    return named(later).get(platform) != earlier["batch"]["targets"].get(platform) or (
+        shown is not None and shown != earlier["batch"].get("destinations", {}).get(platform)
+    )
+
+
+def grants(holders, applied):
+    """{feed: the preview whose approval covers that feed this week}.
+
+    Approval is per destination. For each feed it is the most recently applied approval of a preview
+    that verified the feed and is still current for it: no later preview changed that feed. A change
+    to one feed therefore never takes approval from another, a changed feed needs a new approval
+    (also when it changes back), and an older preview approved after a correction covers only the
+    feeds it is still current for. Derived from the ledger alone, so an upgrade gives the same answer.
+    """
+    position = {}
+    for i, holder in enumerate(holders):
+        position.setdefault(token_of(holder), i)
+    out = {}
+    for token in applied:
+        i = position.get(token)
+        if i is None:
+            continue
+        holder = holders[i]
+        shown = holder["batch"].get("destinations") or {}
+        for platform, target in named(holder).items():
+            if not bound(shown.get(platform), target):
+                continue
+            if any(platform in named(later) and changes(later, holder, platform) for later in holders[i + 1:]):
+                continue
+            out[platform] = holder
+    return out
+
+
+def destination_options(brand, state):
+    """Every verified destination this brand's ledger has seen, for rebuilding a lost correction."""
+    seen = {}
+    for key, record in state["batches"].items():
+        if key.startswith(brand + "/") and "batch" in record:
+            for holder in chain(record):
+                for p, d in (holder["batch"].get("destinations") or {}).items():
+                    if isinstance(d, dict) and d not in seen.setdefault(p, []):
+                        seen[p].append(d)
+    for p, entries in confirmation_history(brand, state).items():
+        for entry in entries:
+            if isinstance(entry["destination"], dict) and entry["destination"] not in seen.setdefault(p, []):
+                seen[p].append(entry["destination"])
+    return seen
+
+
+def rebuild(original, body, token, options):
+    """The correction whose preview, with this token, is exactly the issue body Hank approved.
+
+    Only the token depended on a held feed's configured ID; the body shows that feed as held. So the
+    held ID is not needed: the feeds named, the destinations verified and the wording must match."""
+    def line(d):
+        return d.get("name"), d.get("pageId"), d.get("locationId")
+
+    feeds = [p for p in LABELS if p in original["targets"]]
+    loose = []
+    for size in range(1, len(feeds) + 1):
+        for subset in combinations(feeds, size):
+            choices = [[None] + options.get(p, []) for p in subset]
+            for picked in product(*choices):
+                shown = {p: d for p, d in zip(subset, picked) if d}
+                targets = {p: ({k: v for k, v in d.items() if k != "name"} if d else None)
+                           for p, d in zip(subset, picked)}
+                for legacy in (True, False):
+                    candidate = replacement(original, targets, shown, legacy=legacy)
+                    if preview(candidate, token) != body:
+                        continue
+                    if identity(candidate) == token:
+                        return candidate  # no held feed: the exact token confirms every ID
+                    loose.append(candidate)
+    # With a held feed the token cannot confirm IDs the issue does not show (an Instagram account
+    # ID, a Facebook login). Keep the match only if no other saved destination renders the same line.
+    if len(loose) == 1 and all(q == d or line(q) != line(d) for p, d in loose[0]["destinations"].items()
+                               for q in options.get(p, [])):
+        return loose[0]
+    return None
+
+
+def recover_overwritten(brand, week, record, store, issues):
+    """Round six kept only its newest correction and dropped the one Hank had approved. The approval
+    is still in the ledger (an applied token no saved preview produces) and its issue is still open
+    under a title that carries the token. Rebuild that correction from the issue and keep it, so its
+    feeds stay approved after the upgrade. Its issue, body and command are still checked at every slot.
+    """
+    corrections = saved_corrections(record)
+    if not corrections:
+        return
+    state = store.data
+    known = {token_of(h) for h in chain(record)}
+    options = None
+    for token in state.get("appliedApprovals", {}).get(brand, []):
+        if token in known:
+            continue
+        number = issues.find("Social · " + f"{BRANDS[brand]} · approve {week} · corrected destinations {token[:8]}")
+        if number is None:
+            continue  # another week's approval
+        body, _ = issues.read(number)
+        if not body:
+            continue  # closed: Hank withdrew it
+        if options is None:
+            options = destination_options(brand, state)
+        found = rebuild(record["batch"], body, token, options)
+        if found is None:
+            continue  # edited: no approval to keep
+        # The correction that overwrote it (round six kept one, so it is the earliest saved) named
+        # every feed changed since Sunday. A feed it no longer names had changed back and returned to
+        # the weekly preview under round six, so the old correction keeps no claim on it.
+        scope = sorted(set(found["targets"]) & set(corrections[0]["batch"]["targets"]))
+        record.setdefault("recovered", []).append({"batch": found, "token": token, "issue": number, "scope": scope})
+        known.add(token)
+        store.save()
+
+
+def adopt_unissued(holder, title, issues, store):
+    """A preview saved by an earlier version whose issue was never opened. If the bot did open it and
+    lost the reply, keep that issue and its exact wording. Otherwise no one has seen it: open it in
+    the current wording (Hank receives the emails and handles replies)."""
+    if "issue" in holder or "token" in holder or holder["batch"].get("previewVersion") == 2 or issues is None:
+        return
+    number = issues.find("Social · " + title)
+    if number is not None:
+        holder["issue"] = number
+    else:
+        holder["batch"]["previewVersion"] = 2
+    store.save()
 
 
 def confirmation_history(brand, state):
@@ -439,23 +616,35 @@ def prior_legacy_approvals(original, combined, state):
 
 
 def previews(brand, week, record, targets, resolved, store, issues=None):
-    """The previews that may post this week: the saved one, and a replacement for any destination
-    whose configured IDs or verified name changed since it was saved (all of them for a batch saved
-    in the round-two format, which bound only names, or shown in the b98b864 rendering with no IDs). A
-    replacement keeps the week's receipts and needs its own approval; the saved preview keeps
-    posting to the destinations that did not change."""
+    """(batch, holder, title, owned feeds) for each preview that may post or be approved this week.
+
+    Each feed is owned by its approval (`grants`) while that approval's destination is still the one
+    configured and reported. Otherwise it waits on the newest preview naming it, and a feed whose
+    configured IDs or verified name differ from that preview gets a correction naming only the
+    changed feeds (all of them for a batch saved in the round-two format, which bound only names, or
+    shown in the b98b864 rendering with no IDs). Rows already sent this week stay as they are."""
     batch = record["batch"]
     if batch["brand"] != brand or batch["week"] != week:
         raise ValueError("Pending batch does not match its week; review original batch")
     legacy = resolved is not None and (not current_format(batch) or earlier_render(record, issues, store))
-    corrections = saved_corrections(record)
-    holders = ([] if legacy else [record]) + corrections
-    # The latest preview for each feed owns it. A later correction on a different feed
-    # can never revoke that preview, even if the original already differs from both.
-    owners = {p: holder for holder in holders for p in holder["batch"]["targets"]}
-    changed = {}
+    if issues is not None and resolved is not None:
+        recover_overwritten(brand, week, record, store, issues)
+    holders = chain(record, legacy)
+    for holder in holders:
+        adopt_unissued(holder, title_of(brand, week, holder, record), issues, store)
+    applied = store.data.get("appliedApprovals", {}).get(brand, [])
+    granted = grants(holders, applied)
+    # The newest preview naming each feed is the one Hank would approve for it next.
+    latest = {p: holder for holder in holders for p in named(holder)}
+    owners, changed = {}, {}
     for p, target in targets.items():
-        owner = owners.get(p)
+        grant = granted.get(p)
+        if grant is not None and grant["batch"]["targets"][p] == target and (
+            not resolved or p not in resolved or grant["batch"]["destinations"][p] == resolved[p]
+        ):
+            owners[p] = grant  # approved and unchanged: no pending preview can take it away
+            continue
+        owner = latest.get(p)
         if owner is None or owner["batch"]["targets"].get(p) != target:
             changed[p] = target
         elif resolved and p in resolved:
@@ -463,10 +652,14 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
             # Feeds held in the original weekly preview stay held for the week.
             if (shown is not None or owner is not record) and shown != resolved[p]:
                 changed[p] = target
+        if p not in changed:
+            owners[p] = owner
     if changed:
         if resolved is None:
             raise ValueError("Pending batch destinations changed; review original batch")
+        # Only the changed feeds: every other feed keeps its approval or its pending preview.
         updated = replacement(batch, changed, resolved)
+        corrections = saved_corrections(record)
         if corrections:
             # Distinct approval if the operator later changes back to a previously approved Page.
             updated["replaces"] = identity(corrections[-1]["batch"])
@@ -478,50 +671,13 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
         store.save()
     for holder in holders:
         owned = {p: target for p, target in targets.items() if owners.get(p) is holder}
-        if owned:
-            item = holder["batch"]
-            title = BRANDS[brand] + " · approve " + week if holder is record else corrected_title(item)
-            yield item, holder, title, owned
-            if holder is not record and resolved and legacy_correction(batch, item):
-                yield from legacy_previews(batch, holder, owned, resolved, store.data, issues)
-
-
-def legacy_previews(original, holder, owned, resolved, state, issues):
-    """Keep confirmed feeds running while an old combined correction awaits approval."""
-    combined = holder["batch"]
-    brand, week = original["brand"], original["week"]
-    # publish_preview just rechecked the joint issue. Its approval takes precedence.
-    if identity(combined) in state.get("appliedApprovals", {}).get(brand, []):
-        return
-    confirmed = state.get("approvedDestinations", {}).get(brand, {})
-    remaining = {p for p in owned if p in resolved and confirmed.get(p) == resolved[p]}
-    # Once offered, the new issue governs this feed even if a later draft
-    # contains the missing ID. Closing it must still stop posting.
-    offers = holder.get("reapprovals", {})
-    if remaining - offers.keys():
-        for earlier in prior_legacy_approvals(original, combined, state):
-            covered = {p: owned[p] for p, dest in earlier["destinations"].items()
-                       if p in remaining and p not in offers and dest == resolved[p]}
-            if covered:
-                remaining.difference_update(covered)
-                title = corrected_title(earlier)
-                number = issues.find("Social · " + title)
-                if number is not None:
-                    yield earlier, {"batch": earlier, "issue": number}, title, covered
-    # An overwritten ID can make the exact token unrecoverable. Offer each
-    # confirmed feed alone. Receipts never authorize a new submission.
-    for p in sorted(remaining):
-        if combined["destinations"].get(p) != resolved[p]:
-            continue
-        if p not in offers:
-            single = replacement(original, {p: owned[p]}, resolved)
-            single.update(replaces=identity(combined), reapproval=p)
-            offers[p] = {"batch": single}
-            holder["reapprovals"] = offers
-        offer = offers[p]
-        single = offer["batch"]
-        title = f"{BRANDS[brand]} · {LABELS[p]} needs reapproval · {week} · {identity(single)[:8]}"
-        yield single, offer, title, {p: owned[p]}
+        # An open preview that owns nothing yet is still read, so Hank's approval of it is applied
+        # and takes over the feeds it is current for (from the next cycle).
+        waiting = "issue" in holder and token_of(holder) not in applied and any(
+            targets.get(p) == t for p, t in named(holder).items()
+        )
+        if owned or waiting:
+            yield holder["batch"], holder, title_of(brand, week, holder, record), owned
 
 
 def publish_preview(brand, cfg, store, now, api, issues, batch, record, title, resolved, owned):
@@ -554,6 +710,7 @@ def publish_preview(brand, cfg, store, now, api, issues, batch, record, title, r
         current=resolved,
         recheck=recheck,
         targets=owned,
+        token=record.get("token"),
     )
     if recheck.failed:
         notice(
@@ -601,17 +758,13 @@ def delivered(brand, store, week):
     record = store.data["batches"].get(brand + "/" + week) or {}
     known = {}
     legacy = []
-    for holder in (record, *saved_corrections(record)):
-        batch = holder.get("batch")
-        if isinstance(batch, dict):
-            known[identity(batch)] = batch
-            if holder is not record and legacy_correction(record["batch"], batch):
-                legacy.append(batch["destinations"])
-                for offer in holder.get("reapprovals", {}).values():
-                    single = offer["batch"]
-                    known[identity(single)] = single
-                for earlier in prior_legacy_approvals(record["batch"], batch, store.data):
-                    known[identity(earlier)] = earlier
+    for holder in chain(record) if "batch" in record else ():
+        batch = holder["batch"]
+        known[token_of(holder)] = batch
+        if holder in saved_corrections(record) and legacy_correction(record["batch"], batch):
+            legacy.append(batch["destinations"])
+            for earlier in prior_legacy_approvals(record["batch"], batch, store.data):
+                known.setdefault(identity(earlier), earlier)
     lo, hi = bounds(week)
     applied = store.data.get("appliedApprovals", {}).get(brand, [])
     history = store.data.get("destinationHistory", {}).get(brand, {})
