@@ -361,13 +361,24 @@ def confirmation_history(brand, state):
     return out
 
 
+def saved_corrections(record):
+    corrections = list(record.get("priorReplacements", []))
+    if "replacement" in record:
+        corrections.append(record["replacement"])
+    return corrections
+
+
+def legacy_correction(original, combined):
+    return "previewVersion" not in combined and combined.get("replaces") == identity(original)
+
+
 def prior_legacy_approvals(original, combined, state):
     """Round six kept only the last correction, which repeated every feed changed since Sunday.
 
     Rebuild old corrections from the week's original content and the destinations confirmed
     together at each point in time. Only an exact applied token identifies a saved approval.
     """
-    if "previewVersion" in combined or combined.get("replaces") != identity(original):
+    if not legacy_correction(original, combined):
         return
     brand = original["brand"]
     applied = state.get("appliedApprovals", {}).get(brand, [])
@@ -375,21 +386,40 @@ def prior_legacy_approvals(original, combined, state):
     if not wanted:
         return
     candidates = {}
+    saved = []
+    for key, record in state["batches"].items():
+        if key.startswith(brand + "/"):
+            for holder in (record, *saved_corrections(record)):
+                targets = holder.get("batch", {}).get("targets")
+                if targets and targets not in saved:
+                    saved.append(targets)
 
     def subsets(feeds):
         for size in range(1, len(feeds) + 1):
             yield from combinations(feeds, size)
 
+    def variants(configured, destinations):
+        # A held ID counted toward the token but never entered confirmation history.
+        # Other saved previews can supply that ID, never a destination to publish to.
+        held = configured.keys() - destinations.keys()
+        options = [configured]
+        if held:
+            for prior in saved:
+                option = configured | {p: prior[p] for p in held & prior.keys()}
+                if option not in options:
+                    options.append(option)
+        return options
+
     def collect(targets, shown):
-        # A disconnected feed was still configured in the approved preview. Its IDs
-        # count toward the token, but only verified destinations can own a post.
         for feeds in subsets(targets):
             configured = {p: targets[p] for p in feeds}
             for verified in subsets(configured.keys() & shown.keys()):
-                earlier = replacement(original, configured, {p: shown[p] for p in verified}, legacy=True)
-                token = identity(earlier)
-                if token in wanted:
-                    candidates[token] = earlier
+                destinations = {p: shown[p] for p in verified}
+                for variant in variants(configured, destinations):
+                    earlier = replacement(original, variant, destinations, legacy=True)
+                    token = identity(earlier)
+                    if token in wanted:
+                        candidates[token] = earlier
 
     # Keep narrower corrections recoverable even on ledgers without dated confirmations.
     collect(combined["targets"], combined["destinations"])
@@ -418,9 +448,7 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
     if batch["brand"] != brand or batch["week"] != week:
         raise ValueError("Pending batch does not match its week; review original batch")
     legacy = resolved is not None and (not current_format(batch) or earlier_render(record, issues, store))
-    corrections = list(record.get("priorReplacements", []))
-    if "replacement" in record:
-        corrections.append(record["replacement"])
+    corrections = saved_corrections(record)
     holders = ([] if legacy else [record]) + corrections
     # The latest preview for each feed owns it. A later correction on a different feed
     # can never revoke that preview, even if the original already differs from both.
@@ -454,23 +482,46 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
             item = holder["batch"]
             title = BRANDS[brand] + " · approve " + week if holder is record else corrected_title(item)
             yield item, holder, title, owned
-            # publish_preview just rechecked the combined issue. Once its own approval applies,
-            # it owns every listed feed. While pending, honor a still-open, unchanged earlier
-            # approval for the same confirmed feed, through the normal publish checks.
-            applied = store.data.get("appliedApprovals", {}).get(brand, [])
-            if holder is record or identity(item) in applied or not resolved:
-                continue
-            confirmed = store.data.get("approvedDestinations", {}).get(brand, {})
-            remaining = set(owned)
-            for earlier in prior_legacy_approvals(batch, item, store.data):
-                covered = {p: owned[p] for p, dest in earlier["destinations"].items()
-                           if p in remaining and dest == confirmed.get(p) == resolved.get(p)}
-                if covered:
-                    remaining.difference_update(covered)
-                    title = corrected_title(earlier)
-                    number = issues.find("Social · " + title)
-                    if number is not None:
-                        yield earlier, {"batch": earlier, "issue": number}, title, covered
+            if holder is not record and resolved and legacy_correction(batch, item):
+                yield from legacy_previews(batch, holder, owned, resolved, store.data, issues)
+
+
+def legacy_previews(original, holder, owned, resolved, state, issues):
+    """Keep confirmed feeds running while an old combined correction awaits approval."""
+    combined = holder["batch"]
+    brand, week = original["brand"], original["week"]
+    # publish_preview just rechecked the joint issue. Its approval takes precedence.
+    if identity(combined) in state.get("appliedApprovals", {}).get(brand, []):
+        return
+    confirmed = state.get("approvedDestinations", {}).get(brand, {})
+    remaining = {p for p in owned if p in resolved and confirmed.get(p) == resolved[p]}
+    # Once offered, the new issue governs this feed even if a later draft
+    # contains the missing ID. Closing it must still stop posting.
+    offers = holder.get("reapprovals", {})
+    if remaining - offers.keys():
+        for earlier in prior_legacy_approvals(original, combined, state):
+            covered = {p: owned[p] for p, dest in earlier["destinations"].items()
+                       if p in remaining and p not in offers and dest == resolved[p]}
+            if covered:
+                remaining.difference_update(covered)
+                title = corrected_title(earlier)
+                number = issues.find("Social · " + title)
+                if number is not None:
+                    yield earlier, {"batch": earlier, "issue": number}, title, covered
+    # An overwritten ID can make the exact token unrecoverable. Offer each
+    # confirmed feed alone. Receipts never authorize a new submission.
+    for p in sorted(remaining):
+        if combined["destinations"].get(p) != resolved[p]:
+            continue
+        if p not in offers:
+            single = replacement(original, {p: owned[p]}, resolved)
+            single.update(replaces=identity(combined), reapproval=p)
+            offers[p] = {"batch": single}
+            holder["reapprovals"] = offers
+        offer = offers[p]
+        single = offer["batch"]
+        title = f"{BRANDS[brand]} · {LABELS[p]} needs reapproval · {week} · {identity(single)[:8]}"
+        yield single, offer, title, {p: owned[p]}
 
 
 def publish_preview(brand, cfg, store, now, api, issues, batch, record, title, resolved, owned):
@@ -528,6 +579,16 @@ def publish_preview(brand, cfg, store, now, api, issues, batch, record, title, r
 SUBMITTED = ("uncertain", "accepted", "scheduled", "published", "failed", "unresolved")
 
 
+def dated_receipt(history, start, due):
+    """Digest only. Require a dated change this week, in effect throughout the slot."""
+    for entry in reversed(history):
+        if entry["since"] is None:
+            break
+        since = datetime.fromisoformat(entry["since"])
+        if since <= due + LATE_GRACE:
+            return entry["destination"] if start <= since <= due else None
+
+
 def delivered(brand, store, week):
     """Per feed, the destinations the Mini submitted this week's rows to, in slot order.
 
@@ -539,14 +600,21 @@ def delivered(brand, store, week):
     """
     record = store.data["batches"].get(brand + "/" + week) or {}
     known = {}
-    for holder in (record, *record.get("priorReplacements", []), record.get("replacement") or {}):
+    legacy = []
+    for holder in (record, *saved_corrections(record)):
         batch = holder.get("batch")
         if isinstance(batch, dict):
             known[identity(batch)] = batch
-            if holder is not record:
+            if holder is not record and legacy_correction(record["batch"], batch):
+                legacy.append(batch["destinations"])
+                for offer in holder.get("reapprovals", {}).values():
+                    single = offer["batch"]
+                    known[identity(single)] = single
                 for earlier in prior_legacy_approvals(record["batch"], batch, store.data):
                     known[identity(earlier)] = earlier
     lo, hi = bounds(week)
+    applied = store.data.get("appliedApprovals", {}).get(brand, [])
+    history = store.data.get("destinationHistory", {}).get(brand, {})
     found, unknown = {}, set()
     for key, row in store.data["writes"].items():
         parts = key.split("/")
@@ -561,7 +629,14 @@ def delivered(brand, store, week):
             continue
         if not lo <= due < hi:
             continue
-        dest = ((known.get(row.get("batch")) or {}).get("destinations") or {}).get(platform)
+        token = row.get("batch")
+        dest = ((known.get(token) or {}).get("destinations") or {}).get(platform)
+        if legacy and token not in known and token in applied:
+            # An overwritten correction left a receipt but no reproducible batch. The
+            # dated confirmation and surviving preview must agree on the exact Page.
+            dated = dated_receipt(history.get(platform, []), lo, due)
+            if dated and any(shown.get(platform) == dated for shown in legacy):
+                dest = dated
         if isinstance(dest, dict) and dest.get("accountId"):
             found.setdefault(platform, []).append((due, dest))
         else:

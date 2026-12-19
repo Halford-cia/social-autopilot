@@ -162,7 +162,17 @@ def preview(batch):
         "Central Time. Each row is one feed post per listed destination. Tap a photo to inspect it.",
         "",
     ]
-    if batch.get("replaces"):
+    if batch.get("reapproval"):
+        label = LABELS[batch["reapproval"]]
+        lines += [
+            (
+                f"**{label} needs reapproval.** The Mini could not verify the earlier approval after the upgrade. "
+                "Check this preview and approve it before the next slot to resume this feed only. "
+                "Other pending feeds still need approval. Posts already sent will not repeat."
+            ),
+            "",
+        ]
+    elif batch.get("replaces"):
         lines += [
             "**Corrected destinations for this week.** Only the destinations listed below are posted from "
             "this preview, from its approval on. Posts already sent this week stay as they are, and the "
