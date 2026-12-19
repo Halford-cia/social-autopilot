@@ -2,7 +2,7 @@ import fcntl
 import json
 import os
 import subprocess
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from itertools import combinations
 from urllib.parse import quote
 
@@ -342,20 +342,51 @@ def corrected_title(batch):
     return f"{BRANDS[batch['brand']]} · approve {batch['week']} · corrected destinations {identity(batch)[:8]}"
 
 
-def prior_legacy_approvals(original, combined, applied):
+def confirmation_history(brand, state):
+    """Use the saved confirmation for feeds that predate the change timeline."""
+    history = state.get("destinationHistory", {}).get(brand, {})
+    out = {p: list(h) for p, h in history.items() if h}
+    for p, d in state.get("approvedDestinations", {}).get(brand, {}).items():
+        if p not in out and isinstance(d, dict):
+            out[p] = [{"since": None, "destination": d}]
+    return out
+
+
+def prior_legacy_approvals(original, combined, state):
     """Round six kept only the last correction, which repeated every feed changed since Sunday.
 
-    Its narrower previews used the same original batch, destinations and deterministic token.
-    Recover only exact matches to approvals this Mini actually applied, newest approval first.
+    Rebuild old corrections from the week's original content and the destinations confirmed
+    together at each point in time. Only an exact applied token identifies a saved approval.
     """
-    targets = combined["targets"]
-    if len(targets) < 2 or "previewVersion" in combined or combined.get("replaces") != identity(original):
+    if "previewVersion" in combined or combined.get("replaces") != identity(original):
+        return
+    brand = original["brand"]
+    applied = state.get("appliedApprovals", {}).get(brand, [])
+    wanted = set(applied) - {combined["replaces"], identity(combined)}
+    if not wanted:
         return
     candidates = {}
-    for size in range(1, len(targets)):
-        for feeds in combinations(targets, size):
-            earlier = replacement(original, {p: targets[p] for p in feeds}, combined["destinations"], legacy=True)
-            candidates[identity(earlier)] = earlier
+
+    def collect(targets, shown):
+        for size in range(1, len(targets) + 1):
+            for feeds in combinations(targets, size):
+                earlier = replacement(original, {p: targets[p] for p in feeds}, shown, legacy=True)
+                token = identity(earlier)
+                if token in wanted:
+                    candidates[token] = earlier
+
+    # Keep narrower corrections recoverable even on ledgers without dated confirmations.
+    collect(combined["targets"], combined["destinations"])
+    changes = {}
+    for platform, entries in confirmation_history(brand, state).items():
+        for entry in entries:
+            changes.setdefault(entry["since"] or "", {})[platform] = entry["destination"]
+    shown = {}
+    for stamp in sorted(changes):
+        shown.update(changes[stamp])
+        targets = {p: {k: v for k, v in dest.items() if k != "name"} for p, dest in shown.items()}
+        collect(targets, shown)
+
     for token in reversed(applied):
         if token in candidates:
             yield candidates[token]
@@ -411,13 +442,13 @@ def previews(brand, week, record, targets, resolved, store, issues=None):
             # it owns every listed feed. While pending, honor a still-open, unchanged earlier
             # approval for the same confirmed feed, through the normal publish checks.
             applied = store.data.get("appliedApprovals", {}).get(brand, [])
-            if holder is record or identity(item) in applied:
+            if holder is record or identity(item) in applied or not resolved:
                 continue
             confirmed = store.data.get("approvedDestinations", {}).get(brand, {})
             remaining = set(owned)
-            for earlier in prior_legacy_approvals(batch, item, applied):
+            for earlier in prior_legacy_approvals(batch, item, store.data):
                 covered = {p: owned[p] for p, dest in earlier["destinations"].items()
-                           if p in remaining and dest == confirmed.get(p)}
+                           if p in remaining and dest == confirmed.get(p) == resolved.get(p)}
                 if covered:
                     remaining.difference_update(covered)
                     title = corrected_title(earlier)
@@ -497,8 +528,7 @@ def delivered(brand, store, week):
         if isinstance(batch, dict):
             known[identity(batch)] = batch
             if holder is not record:
-                applied = store.data.get("appliedApprovals", {}).get(brand, [])
-                for earlier in prior_legacy_approvals(record["batch"], batch, applied):
+                for earlier in prior_legacy_approvals(record["batch"], batch, store.data):
                     known[identity(earlier)] = earlier
     lo, hi = bounds(week)
     found, unknown = {}, set()
@@ -538,11 +568,7 @@ def digest_targets(brand, store, week):
     interval from those submissions, keeping all dated confirmations.
     """
     sent, unclear = delivered(brand, store, week)
-    history = store.data.get("destinationHistory", {}).get(brand, {})
-    out = {p: list(h) for p, h in history.items() if h}
-    for p, d in store.data.get("approvedDestinations", {}).get(brand, {}).items():
-        if p not in out and isinstance(d, dict):
-            out[p] = [{"since": None, "destination": d}]
+    out = confirmation_history(brand, store.data)
     for p, rows in sent.items():
         existing = out.get(p, [])
         dated = [entry for entry in existing if entry["since"] is not None]
@@ -566,16 +592,20 @@ def monday_digest(brand, store, now, api, issues):
     not confirmed it), so the first Monday does not close an empty report before the first approval.
     By Sunday it is posted anyway, marked partial, naming what could not be measured."""
     local = now.astimezone(CT).date()
-    previous = (local - timedelta(days=local.weekday() + 7)).isoformat()
-    # Every weekly draft, approval and posting receipt belongs to a brand/week batch.
-    # Include the usual previous-week report even if that week had no batch.
-    last_key = brand + "/" + previous
-    due = {k for k in store.data["batches"] if k.startswith(brand + "/") and k <= last_key}
-    for digest_key in sorted((due | {last_key}) - store.data["digests"].keys()):
-        week = digest_key.split("/")[1]
+    previous = local - timedelta(days=local.weekday() + 7)
+    # Manual Blotato posts leave no local batch. Walk the brand's calendar from its
+    # earliest draft or report, including holes before a later successful digest.
+    prefix = brand + "/"
+    known = store.data["batches"].keys() | store.data["digests"].keys()
+    first = min([previous] + [date.fromisoformat(k[len(prefix):]) for k in known if k.startswith(prefix)])
+    for days in range(0, (previous - first).days + 1, 7):
+        week = (first + timedelta(days=days)).isoformat()
+        digest_key = prefix + week
+        if digest_key in store.data["digests"]:
+            continue
         targets, unclear = digest_targets(brand, store, week)
         missing = [p for p in MEASURED if p not in targets]
-        if missing and week == previous and local.weekday() < 6:
+        if missing and week == previous.isoformat() and local.weekday() < 6:
             continue
         lo, hi = bounds(week)
         rows = pages(
