@@ -107,8 +107,9 @@ class Recovery(unittest.TestCase):
                 run.tick(t)
             self.assertEqual([p["post"]["target"]["pageId"] for p in sent_to(self.api, "facebook")], ["page-b"] * 4)
             self.assertEqual(sent_to(self.api, "instagram"), [])
-            # One read rebuilds the overwritten correction from its issue, then one recheck per slot.
-            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 5)
+            # Round 12: the ledger rebuilds the overwritten correction exactly (its token proves the held
+            # Instagram ID, which the pending preview still carries), so the issue is read once per slot.
+            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 4)
             self.assertNotIn(identity(pending["batch"]), store.data["appliedApprovals"]["eden"])
             sent, unclear = delivered("eden", store, pending["batch"]["week"])
             self.assertFalse(unclear)
@@ -233,7 +234,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(pages, ["page-b"] * 4)
             self.assertEqual(sent_to(self.api, "instagram"), [])
             self.assertEqual(store.data["approvedDestinations"]["eden"]["instagram"]["accountId"], "ig-two")
-            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 5)
+            self.assertEqual(sum(c.args == (earlier,) for c in run.issues.read.call_args_list), 4)
 
     def test_joint_approval_before_dated_history_uses_the_saved_confirmation(self):
         run, times, _, _ = self.joint_correction()

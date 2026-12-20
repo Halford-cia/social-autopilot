@@ -138,6 +138,9 @@ class EditedApproval(unittest.TestCase):
                     "issue": {
                         "body": "preview",
                         "state": "OPEN",
+                        "lastEditedAt": None,
+                        "editor": None,
+                        "includesCreatedEdit": False,
                         "author": {"databaseId": 9},
                         "comments": {
                             "pageInfo": {"hasNextPage": False, "endCursor": None},

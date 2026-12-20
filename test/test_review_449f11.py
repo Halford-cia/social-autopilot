@@ -755,7 +755,9 @@ class ReviewReproductions(Timed):
         for slot in t[3:]:
             week.tick(slot)
         self.assertEqual([p for when, p in self.facebook(week) if when >= t[3]], [])
-        self.assertNotIn("recovered", week.mini.ledger()["batches"][f"eden/{WEEK}"])
+        # Round 12: the edited approval keeps its place (rebuilt from the ledger), and approves nothing.
+        recovered = week.mini.ledger()["batches"][f"eden/{WEEK}"].get("recovered", [])
+        self.assertIn(joint, [r["issue"] for r in recovered])
 
     def test_r11_unissued_old_draft_opens_in_current_wording(self):
         week = Scenario(self, random.Random(0), start="547d94f")
@@ -834,9 +836,11 @@ class RebuildFromIssue(Timed):
 
         batch, token = self.approved({"facebook": self.fb}, {"instagram": {"accountId": "typo"}})
         options = {"facebook": [self.fb], "instagram": [self.ig]}
-        found = rebuild(self.original, self.preview(batch), token, options)
+        found = rebuild(self.original, self.preview(batch), token, options, {"facebook": [self.fb]})
         self.assertEqual(found["destinations"], {"facebook": self.fb})
         self.assertEqual(self.preview(found, token), self.preview(batch))
+        # Round 12: the verified Page must be one Hank's approvals confirmed.
+        self.assertIsNone(rebuild(self.original, self.preview(batch), token, options, {}))
 
     def test_same_line_for_two_saved_destinations_is_refused_when_a_feed_was_held(self):
         from social.runtime import rebuild
@@ -844,19 +848,21 @@ class RebuildFromIssue(Timed):
         batch, token = self.approved({"facebook": self.fb}, {"instagram": {"accountId": "typo"}})
         twin = dict(self.fb, accountId="other-login")  # same Page and name through another login
         self.assertIsNone(rebuild(self.original, self.preview(batch), token,
-                                  {"facebook": [self.fb, twin], "instagram": [self.ig]}))
+                                  {"facebook": [self.fb, twin], "instagram": [self.ig]},
+                                  {"facebook": [self.fb, twin]}))
 
     def test_no_held_feed_needs_the_exact_token(self):
-        from social.runtime import rebuild
+        from social.runtime import approved_batch, rebuild
 
         batch, token = self.approved({"facebook": self.fb, "instagram": self.ig}, {})
         twin = dict(self.ig, accountId="ig-other")  # same handle, other account ID
         options = {"facebook": [self.fb], "instagram": [twin, self.ig]}
-        found = rebuild(self.original, self.preview(batch), token, options)
+        found = approved_batch(self.original, token, options, {})
         self.assertEqual(self.identity(found), token)
         self.assertEqual(found["destinations"]["instagram"]["accountId"], "ig2")
-        self.assertIsNone(rebuild(self.original, self.preview(batch).replace("Stay Eden Cabins", "Stay Eden"),
-                                  token, options))
+        # Round 12: with every target known, a rendering match alone never stands in for the token.
+        self.assertIsNone(rebuild(self.original, self.preview(batch), token, options, options))
+        self.assertIsNone(approved_batch(self.original, token, {"facebook": [self.fb], "instagram": [twin]}, {}))
 
 
 if __name__ == "__main__":

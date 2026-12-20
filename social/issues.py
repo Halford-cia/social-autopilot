@@ -54,7 +54,10 @@ class Issues:
         """Issue body and comments, each with the author's numeric ID and whether anyone edited it.
 
         REST comments expose no editor, so moderators' edits are read from GraphQL. A comment counts
-        as unedited only when GitHub reports no edit time, no editor and no creation edit.
+        as unedited only when GitHub reports no edit time, no editor and no creation edit. The bot
+        never edits an issue's text, so the body is returned only under the same test: an edited
+        preview (or one whose edit state GitHub does not report) reads as empty, like a closed issue,
+        and approves nothing.
         """
         owner, name = self.base.split("/")[1:3]
         comments, cursor, body = [], None, ""
@@ -68,6 +71,8 @@ class Issues:
             issue = data["data"]["repository"]["issue"]
             if (issue.get("author") or {}).get("databaseId") != self.actor or issue["state"] != "OPEN":
                 return "", []
+            if not unedited(issue):
+                return "", []
             body = issue["body"]
             block = issue["comments"]
             for c in block["nodes"]:
@@ -76,11 +81,7 @@ class Issues:
                         "user": {"id": (c.get("author") or {}).get("databaseId")},
                         "body": c.get("body") or "",
                         "createdAt": c.get("createdAt"),
-                        "edited": not (
-                            c.get("lastEditedAt") is None
-                            and c.get("editor") is None
-                            and c.get("includesCreatedEdit") is False
-                        ),
+                        "edited": not unedited(c),
                     }
                 )
             if not block["pageInfo"]["hasNextPage"]:
@@ -89,10 +90,16 @@ class Issues:
         raise RuntimeError("GitHub operation failed")
 
 
+def unedited(node):
+    """GitHub reports no edit time, no editor and no creation edit (missing fields count as edited)."""
+    return node.get("lastEditedAt") is None and node.get("editor") is None and node.get("includesCreatedEdit") is False
+
+
 ACTOR = "...on User{databaseId} ...on Bot{databaseId}"
 READ = (
     "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name)"
-    "{issue(number:$number){body state author{" + ACTOR + "} comments(first:100,after:$after)"
+    "{issue(number:$number){body state lastEditedAt includesCreatedEdit editor{login} author{" + ACTOR + "}"
+    " comments(first:100,after:$after)"
     "{pageInfo{hasNextPage endCursor} nodes{body createdAt lastEditedAt includesCreatedEdit"
     " editor{login} author{" + ACTOR + "}}}}}}"
 )

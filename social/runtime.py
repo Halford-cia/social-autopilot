@@ -378,7 +378,8 @@ def title_of(brand, week, holder, record):
 
 def chain(record, legacy=False):
     """The week's previews, oldest first: the weekly preview (unless it bound names only), the
-    corrections round six overwrote (recovered from their issues), then every saved correction.
+    corrections round six overwrote (recovered in the order Hank applied them; one that could not be
+    established stays as `withdrawn`, naming its feeds with unknown IDs), then every saved correction.
     Each preview names some feeds, with the configured IDs and a verified destination or held."""
     out = ([] if legacy else [record]) + list(record.get("recovered", []))
     for holder in saved_corrections(record):
@@ -447,69 +448,140 @@ def destination_options(brand, state):
     return seen
 
 
-def rebuild(original, body, token, options):
-    """The correction whose preview, with this token, is exactly the issue body Hank approved.
+def ids(d):
+    return {k: v for k, v in d.items() if k != "name"}
 
-    Only the token depended on a held feed's configured ID; the body shows that feed as held. So the
-    held ID is not needed: the feeds named, the destinations verified and the wording must match."""
+
+def target_options(brand, state):
+    """Every configured destination (IDs only) this brand's ledger has saved or confirmed, for the
+    configured IDs of a feed a lost correction showed as held."""
+    seen = {}
+
+    def add(p, t):
+        if isinstance(t, dict) and t and t not in seen.setdefault(p, []):
+            seen[p].append(t)
+
+    for key, record in state["batches"].items():
+        if key.startswith(brand + "/") and "batch" in record:
+            for holder in chain(record):
+                for p, t in (holder["batch"].get("targets") or {}).items():
+                    add(p, t)
+    for p, entries in confirmation_history(brand, state).items():
+        for entry in entries:
+            if isinstance(entry["destination"], dict):
+                add(p, ids(entry["destination"]))
+    return seen
+
+
+def confirmed_options(brand, state):
+    """{feed: destinations Hank's applied approvals confirmed}, as the ledger recorded them."""
+    return {p: [e["destination"] for e in entries if isinstance(e["destination"], dict)]
+            for p, entries in confirmation_history(brand, state).items()}
+
+
+def approved_batch(original, token, confirmed, configured):
+    """The correction whose token is exactly the one Hank applied, rebuilt from the ledger alone.
+
+    Every applied approval recorded the destinations it verified, and a feed it showed as held kept
+    configured IDs some saved preview or confirmation also carries. The token hashes the whole
+    preview, so a match proves the feeds named, the destinations verified and every configured ID,
+    held ones included. The issue text is not used: it is checked at every slot like any other."""
+    feeds = [p for p in LABELS if p in original["targets"]]
+    for size in range(1, len(feeds) + 1):
+        for subset in combinations(feeds, size):
+            choices = [[(d, ids(d)) for d in confirmed.get(p, [])] + [(None, t) for t in configured.get(p, [])]
+                       for p in subset]
+            for picked in product(*choices):
+                shown = {p: d for p, (d, _) in zip(subset, picked) if d}
+                targets = {p: t for p, (_, t) in zip(subset, picked)}
+                for legacy in (True, False):
+                    candidate = replacement(original, targets, shown, legacy=legacy)
+                    if identity(candidate) == token:
+                        return candidate
+    return None
+
+
+def rebuild(original, body, token, options, confirmed):
+    """A correction with a held feed whose configured IDs no saved preview carries, rebuilt from the
+    exact issue text Hank approved (the reader returns no text for an edited issue).
+
+    The token cannot confirm IDs the issue does not show (an Instagram account ID, a Facebook login),
+    so the match is kept only if a feed really was held, each verified destination is one Hank's
+    approvals confirmed, it is the only match and no other saved destination renders the same line.
+    The held feed's IDs stay unknown (None), so its mention still counts as a possible change."""
     def line(d):
         return d.get("name"), d.get("pageId"), d.get("locationId")
 
+    if not body:
+        return None
     feeds = [p for p in LABELS if p in original["targets"]]
     loose = []
     for size in range(1, len(feeds) + 1):
         for subset in combinations(feeds, size):
             choices = [[None] + options.get(p, []) for p in subset]
             for picked in product(*choices):
+                if all(picked):
+                    continue  # every target known: only the exact token (approved_batch) may match
                 shown = {p: d for p, d in zip(subset, picked) if d}
-                targets = {p: ({k: v for k, v in d.items() if k != "name"} if d else None)
-                           for p, d in zip(subset, picked)}
+                targets = {p: (ids(d) if d else None) for p, d in zip(subset, picked)}
                 for legacy in (True, False):
                     candidate = replacement(original, targets, shown, legacy=legacy)
-                    if preview(candidate, token) != body:
-                        continue
-                    if identity(candidate) == token:
-                        return candidate  # no held feed: the exact token confirms every ID
-                    loose.append(candidate)
-    # With a held feed the token cannot confirm IDs the issue does not show (an Instagram account
-    # ID, a Facebook login). Keep the match only if no other saved destination renders the same line.
-    if len(loose) == 1 and all(q == d or line(q) != line(d) for p, d in loose[0]["destinations"].items()
-                               for q in options.get(p, [])):
-        return loose[0]
+                    if preview(candidate, token) == body:
+                        loose.append(candidate)
+    if len(loose) != 1:
+        return None
+    found = loose[0]
+    if all(d in confirmed.get(p, []) and all(q == d or line(q) != line(d) for q in options.get(p, []))
+           for p, d in found["destinations"].items()):
+        return found
     return None
 
 
 def recover_overwritten(brand, week, record, store, issues):
     """Round six kept only its newest correction and dropped the one Hank had approved. The approval
-    is still in the ledger (an applied token no saved preview produces) and its issue is still open
-    under a title that carries the token. Rebuild that correction from the issue and keep it, so its
-    feeds stay approved after the upgrade. Its issue, body and command are still checked at every slot.
+    is still in the ledger (an applied token no saved preview produces) and its issue under a title
+    that carries the token. Every such approval keeps its place in the week's history, in the order
+    Hank applied them, whether or not it still stands:
+
+    - Rebuilt exactly (the token proves it) when the ledger holds its destinations and IDs, whatever
+      the state of its issue. Its issue, text and command are checked at every slot like any other, so
+      a closed or edited one approves nothing and its feeds wait for a fresh approval; a feed it
+      showed as held with unchanged IDs keeps the approval it had.
+    - Otherwise rebuilt from its unedited text when a held feed's IDs are the only unknown.
+    - Otherwise (closed, edited, or ambiguous) kept as withdrawn: it approves nothing and counts as a
+      change to every feed it may have named, so an earlier approval never comes back for them.
     """
     corrections = saved_corrections(record)
     if not corrections:
         return
     state = store.data
     known = {token_of(h) for h in chain(record)}
-    options = None
+    # The correction that overwrote it (round six kept one, so it is the earliest saved) named every
+    # feed changed since Sunday. A feed it no longer names had changed back and returned to the weekly
+    # preview under round six, so the old correction keeps no claim on it.
+    latest_scope = set(corrections[0]["batch"]["targets"])
+    lookups = None
     for token in state.get("appliedApprovals", {}).get(brand, []):
         if token in known:
             continue
         number = issues.find("Social · " + f"{BRANDS[brand]} · approve {week} · corrected destinations {token[:8]}")
         if number is None:
             continue  # another week's approval
-        body, _ = issues.read(number)
-        if not body:
-            continue  # closed: Hank withdrew it
-        if options is None:
-            options = destination_options(brand, state)
-        found = rebuild(record["batch"], body, token, options)
+        if lookups is None:
+            lookups = destination_options(brand, state), confirmed_options(brand, state), target_options(brand, state)
+        options, confirmed, configured = lookups
+        found = approved_batch(record["batch"], token, confirmed, configured)
         if found is None:
-            continue  # edited: no approval to keep
-        # The correction that overwrote it (round six kept one, so it is the earliest saved) named
-        # every feed changed since Sunday. A feed it no longer names had changed back and returned to
-        # the weekly preview under round six, so the old correction keeps no claim on it.
-        scope = sorted(set(found["targets"]) & set(corrections[0]["batch"]["targets"]))
-        record.setdefault("recovered", []).append({"batch": found, "token": token, "issue": number, "scope": scope})
+            body, _ = issues.read(number)
+            found = rebuild(record["batch"], body, token, options, confirmed)
+        if found is not None:
+            scope = sorted(set(found["targets"]) & latest_scope)
+            entry = {"batch": found, "token": token, "issue": number, "scope": scope}
+        else:
+            scope = sorted(latest_scope)
+            entry = {"batch": replacement(record["batch"], dict.fromkeys(scope), {}, legacy=True),
+                     "token": token, "issue": number, "scope": scope, "withdrawn": True}
+        record.setdefault("recovered", []).append(entry)
         known.add(token)
         store.save()
 
@@ -759,6 +831,8 @@ def delivered(brand, store, week):
     known = {}
     legacy = []
     for holder in chain(record) if "batch" in record else ():
+        if holder.get("withdrawn"):
+            continue  # an approval that could not be rebuilt: its receipts use the dated evidence below
         batch = holder["batch"]
         known[token_of(holder)] = batch
         if holder in saved_corrections(record) and legacy_correction(record["batch"], batch):
