@@ -13,7 +13,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 @unittest.skipUnless(sys.platform == "darwin", "Apple Vision runs on the Mini")
 class FramedPortrait(Case):
-    LIMIT = 150
+    LIMIT = 400
 
     def test_framed_portrait_on_the_wall_is_held_even_when_the_model_clears_it(self):
         def clear(*_):

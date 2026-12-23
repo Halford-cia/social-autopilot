@@ -30,7 +30,7 @@ The Mini reads the issue every 15 minutes. It then emails what was scheduled, an
 
 - Nothing is sent to Blotato before the approval, photos included.
 - An approval is used once. After that, change posts in Blotato's calendar.
-- Only a new, unedited comment from Hank's account counts, and his latest `/approve` line decides. If a line cannot be read, nothing is scheduled and an email says why.
+- Only a new, unedited comment from Hank's account counts, and the latest `/approve` line decides. If a line cannot be read, nothing is scheduled and an email says why.
 - Closing the issue or editing its text cancels the preview.
 - A late approval schedules only the posts still at least 5 minutes away.
 - If one brand cannot be drafted, the other brand's preview opens alone at 6 PM on Sunday. The late brand gets its own preview if it is ready by Monday.
@@ -78,7 +78,7 @@ Let the `security` command read them when macOS asks.
 Create a **private** GitHub repository with Issues turned on. The Mini refuses a public one.
 
 - The Mini's own GitHub login needs **Issues** and **Contents** read and write there: previews are issues, and their photos are files under `photos/`. It also needs read access to the Acacia facts repository.
-- Hank approves from his own, different GitHub login.
+- Hank approves from a personal, different GitHub login.
 
 ### 4. Install and configure
 
@@ -88,7 +88,7 @@ Needs Python 3.11+, Node 22+, Git and the GitHub CLI.
 cd ~/social/social-autopilot
 python3.13 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-tools/test.sh                                   # offline
+.venv/bin/python tools/test.py                  # offline
 .venv/bin/python -m social.cli demo             # a sample preview, offline
 data_dir="$HOME/Library/Application Support/social-autopilot"
 mkdir -p -m 700 "$data_dir"
@@ -176,7 +176,7 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.acacia.social
 
 **Problems.** Each problem is emailed once a day while it lasts, and the other steps keep running. If Blotato does not confirm a post, the Mini never sends it again. The weekly email marks it **UNKNOWN**: look in Blotato's calendar before making it by hand. Posts that fail after scheduling are listed at [my.blotato.com](https://my.blotato.com/posts?status=failed).
 
-**Comments and DMs.** Blotato's API reference describes no email or other notification for its inbox, so the Mini sends one email per new comment or DM. It starts with arrivals after the first cycle. Hank replies himself. Customer text goes only to Mail, never to GitHub, the logs or the ledger. If Blotato turns out to have its own email alerts, this part (`social/inbox.py`) can go.
+**Comments and DMs.** Blotato's API reference describes no email or other notification for its inbox, so the Mini sends one email per new comment or DM. It starts with arrivals after the first cycle. Hank sends all replies. Customer text goes only to Mail, never to GitHub, the logs or the ledger. If Blotato turns out to have its own email alerts, this part (`social/inbox.py`) can go.
 
 **Claude spending.** `maxTokensPerRun` (example 16000) limits one cycle, and `monthlySpendLimitCents` (example 1000, which is $10) limits a UTC month. At the limit, drafting stops; approvals and the permission sweep go on. Prices are in `social/claude.py`, last checked November 27, 2026.
 
@@ -184,4 +184,4 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.acacia.social
 
 ## Tests
 
-`tools/test.sh` runs every test file offline, with Blotato, CompanyCam, Claude, GitHub and Mail simulated. Every test has a time limit.
+`.venv/bin/python tools/test.py` runs every test offline, with Blotato, CompanyCam, Claude, GitHub and Mail simulated. Every test has a time limit.

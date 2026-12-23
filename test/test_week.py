@@ -57,7 +57,7 @@ class BeforeApproval(Mini):
                 self.tick()
                 self.assertEqual(self.data["previews"][0]["state"], "open")
         self.assert_nothing_in_blotato()
-        # Hank hears about each line of his that was refused, once each.
+        # Hank hears about each refused line, once each.
         refused = [s for s in self.subjects() if "was not used" in s]
         self.assertEqual(len(refused), 8)
         self.tick()
@@ -66,7 +66,7 @@ class BeforeApproval(Mini):
     def test_the_latest_line_decides(self):
         self.tick()
         self.comment("/approve " + self.code())
-        self.comment("/approve " + self.code() + " drop A8")  # he meant to drop something
+        self.comment("/approve " + self.code() + " drop A8")  # A8 does not exist
         self.tick()
         self.assert_nothing_in_blotato()
 

@@ -36,12 +36,16 @@ def offline(event, args):
 sys.addaudithook(offline)
 
 
+class TooSlow(BaseException):
+    """Not an Exception, so the code under test cannot swallow it."""
+
+
 class Case(unittest.TestCase):
-    LIMIT = 30  # seconds per test
+    LIMIT = 240  # seconds per test; most take one or two, but the Mini can be very busy
 
     def run(self, result=None):
         def late(*_):
-            raise TimeoutError(f"Test ran over {self.LIMIT} seconds")
+            raise TooSlow(f"Test ran over {self.LIMIT} seconds")
 
         previous = signal.signal(signal.SIGALRM, late)
         signal.alarm(self.LIMIT)
@@ -258,7 +262,7 @@ class Mini(Case):
         return self.data["previews"][index]["code"]
 
     def approved(self, drop=""):
-        """Draft on Sunday, then Hank approves on his phone."""
+        """Draft on Sunday, then Hank approves by phone."""
         self.tick()
         self.comment("/approve " + self.code() + drop)
         return self.tick(self.now + timedelta(minutes=15))

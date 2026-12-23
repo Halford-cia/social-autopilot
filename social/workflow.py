@@ -26,11 +26,11 @@ def approve_lines(comments, owner):
 
 
 def approval(comments, owner, token, batches):
-    """The (post id, platform) pairs Hank left out, or None while he has not approved.
+    """The (post id, platform) pairs Hank left out, or None without an approval.
 
-    Only his own comments count, and only his latest /approve line. It must never have been edited,
+    Only Hank's own comments count, and only the latest /approve line. It must never have been edited,
     carry this preview's code and name only posts that exist: a drop list that cannot be read
-    approves nothing, so a post he meant to leave out is never scheduled.
+    approves nothing, so a post meant to be left out is never scheduled.
     """
     mine = approve_lines(comments, owner)
     if not mine:

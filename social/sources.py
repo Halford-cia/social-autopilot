@@ -24,7 +24,7 @@ def blob_sha(data):
 def git_bytes(repo, path, *, missing_ok=False):
     """Read path at origin/main. With missing_ok, an absent file is None; a broken repo still raises."""
     git = ["git", "-C", str(Path(repo).expanduser())]
-    quiet = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    quiet = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
     if missing_ok:
         subprocess.run([*git, "rev-parse", "--verify", "--quiet", "origin/main^{commit}"], check=True, **quiet)
         listing = subprocess.run([*git, "ls-tree", "-z", "origin/main", "--", path], check=True, **quiet).stdout
@@ -91,4 +91,5 @@ def check(brand, config, captions=(), *, live=False):
         input=json.dumps(list(captions)).encode(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        timeout=120,
     )

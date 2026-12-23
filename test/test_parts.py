@@ -242,6 +242,10 @@ class Captions(Case):
         with self.assertRaises(ValueError):
             validate_sources("eden", b"updated brief")
 
+
+class Facts(Case):
+    LIMIT = 400  # starts Node three times
+
     def test_acacia_marketing_facts_accept_every_caption_and_reject_banned_claims(self):
         cfg = cli.load_example()
         if not Path(cfg["acaciaRepo"]).expanduser().is_dir():

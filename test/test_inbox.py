@@ -51,8 +51,8 @@ class Inbox(Mini):
         for hours in (1, 24, 36):
             self.later(hours=hours)
         self.web.comments = [self.item("late")]
-        self.later(hours=37)
-        self.later(hours=50)
+        for hours in (37, 61, 62):  # the next full scan is due a day after hour 36
+            self.later(hours=hours)
         self.assertEqual(len(self.inbox_mail), 1)
 
     def test_mail_outage_keeps_the_arrival_for_the_next_cycle(self):
