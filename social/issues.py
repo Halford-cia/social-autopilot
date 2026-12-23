@@ -1,8 +1,11 @@
 """GitHub Issues is the phone UI. The Mini only uses the existing gh login."""
 
+import base64
 import json
 import re
 import subprocess
+
+from .sources import blob_sha
 
 
 class Issues:
@@ -10,17 +13,18 @@ class Issues:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
             raise ValueError("Set the private operations repository")
         self.base = "repos/" + repo
+        self.web = "https://github.com/" + repo
         if self.api(self.base)["private"] is not True:
-            raise ValueError("Use a private repository for approvals and digests")
+            raise ValueError("Use a private repository for approvals")
         self.actor = self.api("user")["id"]
         self.cache = None
 
-    def api(self, endpoint, body=None, paginate=False):
+    def api(self, endpoint, body=None, paginate=False, method="POST"):
         args = ["gh", "api", endpoint]
         if paginate:
             args.extend(["--paginate", "--slurp"])
         if body is not None:
-            args.extend(["--method", "POST", "--input", "-"])
+            args.extend(["--method", method, "--input", "-"])
         result = subprocess.run(
             args,
             input=json.dumps(body) if body is not None else None,
@@ -49,6 +53,26 @@ class Issues:
             issue = self.api(self.base + "/issues", {"title": title, "body": body})
             self.cache[title] = issue["number"]
         return self.cache[title]
+
+    def link(self, number):
+        return f"{self.web}/issues/{number}"
+
+    def photo(self, path, data):
+        """Store one screened photo in the private repository and return its page there.
+
+        The name carries the photo's fingerprint, so after an interrupted draft the same file is
+        found again: GitHub refuses the second write and the stored blob is compared instead."""
+        endpoint = f"{self.base}/contents/{path}"
+        try:
+            self.api(
+                endpoint,
+                {"message": "Add " + path, "content": base64.b64encode(data).decode()},
+                method="PUT",
+            )
+        except RuntimeError:
+            if self.api(endpoint)["sha"] != blob_sha(data):
+                raise
+        return f"{self.web}/blob/HEAD/{path}"
 
     def read(self, number):
         """Issue body and comments, each with the author's numeric ID and whether anyone edited it.

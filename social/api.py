@@ -76,7 +76,15 @@ class Blotato:
             raise ValueError("Unsupported Blotato write")
         return self.send("POST", self.base + path, self.headers, json.dumps(body).encode())
 
+    def delete(self, path):
+        if not path.startswith("/schedules/") or path.count("/") != 2 or path.endswith("/"):
+            raise ValueError("Unsupported Blotato delete")
+        self.send("DELETE", self.base + path, self.headers)
+
     def upload(self, data):
+        # Images only. Google Business Profile takes no video, and the photo screen reads JPEGs.
+        if not data.startswith(b"\xff\xd8\xff"):
+            raise ValueError("Only a JPEG can be uploaded")
         ticket = self.post("/media/uploads", {"filename": "photo.jpg"})
         url = https(ticket["publicUrl"], public=True)
         self.send("PUT", https(ticket["presignedUrl"]), {"Content-Type": "image/jpeg"}, data)

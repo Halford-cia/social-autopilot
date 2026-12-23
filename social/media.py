@@ -261,10 +261,6 @@ CC = "https://api.companycam.com/v2"
 DEFAULT_PERMISSION_TAG = "Photo OK"
 
 
-def photo_permission_tag(config):
-    return config["brands"]["acacia"].get("photoPermissionTag", DEFAULT_PERMISSION_TAG)
-
-
 def companycam(key, fetch):
     def page(path, **query):
         return fetch("GET", CC + path + ("?" + urlencode(query) if query else ""), {"Authorization": "Bearer " + key})
@@ -307,7 +303,7 @@ def project_permission(rows, project_id, permission_tag):
     return "held"
 
 
-def company_photos(key, fetch=request, *, sources=False, permission_tag=DEFAULT_PERMISSION_TAG):
+def company_photos(key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG):
     _, rows = companycam(key, fetch)
     tags = {tag_value(t): t["id"] for t in rows("/tags")}
     if not {"after", "drone"} <= tags.keys():
@@ -328,11 +324,11 @@ def company_photos(key, fetch=request, *, sources=False, permission_tag=DEFAULT_
                 "project_id": project_id,
                 "version": photo_version(photo),
             }
-            yield (url, source) if sources else url
+            yield url, source
 
 
 def recheck_company(source, key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG):
-    """Before submission, verify the photo and fresh permission on the same job.
+    """After approval and before the upload, verify the photo and fresh permission on the same job.
 
     "held" means withdrawn or changed (a replacement needs a new preview). "retry" means
     CompanyCam could not answer now; nothing is submitted this cycle.
@@ -366,10 +362,13 @@ def recheck_repo(source, repo):
     return "ok" if data is not None and blob_sha(data) == source.get("blob") else "held"
 
 
-def media_picker(brand, config, api, company_key=None):
+def media_picker(brand, config, company_key=None):
+    """pick(card source) -> {"jpeg": screened pixels, "source": where they came from} or None.
+    Nothing is uploaded here."""
     photos = None
     if brand == "acacia":
-        photos = company_photos(company_key, sources=True, permission_tag=photo_permission_tag(config))
+        tag = config["brands"]["acacia"].get("photoPermissionTag", DEFAULT_PERMISSION_TAG)
+        photos = company_photos(company_key, permission_tag=tag)
     if brand == "eden":
         # Select from current upstream main, never a stale local ref; a failed fetch raises.
         refresh_repo(config["edenRepo"])
@@ -382,7 +381,7 @@ def media_picker(brand, config, api, company_key=None):
                 except RemoteError:
                     continue
                 if safe := sanitize(data, brand):
-                    return {"url": api.upload(safe), "source": origin}
+                    return {"jpeg": safe, "source": origin}
         else:
             for i in (2, 3, 4, 1):
                 path = f"public/images/{source}-{i}.webp"
@@ -391,7 +390,7 @@ def media_picker(brand, config, api, company_key=None):
                     continue  # an unavailable candidate; repository failures still raise
                 if safe := sanitize(data, brand):
                     return {
-                        "url": api.upload(safe),
+                        "jpeg": safe,
                         "source": {"kind": "repo", "path": path, "blob": blob_sha(data)},
                     }
         return None

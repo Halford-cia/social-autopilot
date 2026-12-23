@@ -1,41 +1,14 @@
-"""Read incoming activity for confirmed destinations and email the operator."""
+"""Email Hank each new comment and DM. Blotato's API documents no notification of its own."""
+
 import hashlib
-import json
-import subprocess
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlsplit
 
 from .api import pages
+from .mail import send_email
 from .planner import BRANDS, LABELS
 
-
 RETENTION = timedelta(days=45)
-
-
-# Mail.app uses the Mini user's existing outgoing account. Read the message as data from stdin.
-# Neither the recipient nor customer text appears in process arguments, logs or GitHub issues.
-MAIL_SCRIPT = """
-ObjC.import('Foundation');
-const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-const note = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)));
-const mail = Application('Mail');
-const msg = mail.OutgoingMessage({subject: note.subject, content: note.body, visible: false});
-mail.outgoingMessages.push(msg);
-msg.toRecipients.push(mail.ToRecipient({address: note.to}));
-if (!msg.send()) throw Error('Mail did not accept the notification');
-"""
-
-
-def send_email(recipient, subject, body):
-    if not isinstance(recipient, str) or recipient.count("@") != 1 or any(
-        c.isspace() or c in '<>,;' for c in recipient
-    ):
-        raise ValueError("Set notificationEmail to Hank's mailbox")
-    subprocess.run(
-        ["/usr/bin/osascript", "-l", "JavaScript", "-e", MAIL_SCRIPT],
-        input=json.dumps({"to": recipient, "subject": subject, "body": body}).encode(),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True,
-    )
 
 
 def event_ref(owner, kind, eid):
@@ -118,11 +91,11 @@ def read_inbox(brand, platform, dest, store, now, api, recipient):
     posts = pages(api.get, "/posts", platform=platform, status="published", source="all", limit=250,
                   since="1970-01-01T00:00:00Z", until=now.isoformat())
     cache = {}
-    seen = state.setdefault("inboxSeen", {})
+    seen = state["inboxSeen"]
     for kind, item in incoming(api, platform, dest, since, now):
-        owner = dest["accountId"] if platform == "facebook" else brand
-        ref = event_ref(owner, kind, item["id"])
-        if ref in seen or event_ref(brand, kind, item["id"]) in seen:  # includes pre-upgrade keys
+        # Both brands' Pages can share one Facebook login, so an unassigned arrival is emailed once.
+        ref = event_ref(dest["accountId"] if platform == "facebook" else brand, kind, item["id"])
+        if ref in seen:
             continue
         pid = item.get("postId") if kind == "comments" else None
         if pid and pid not in cache:
@@ -132,6 +105,7 @@ def read_inbox(brand, platform, dest, store, now, api, recipient):
                     break
         note = notification(brand, platform, dest, kind, item, cache.get(pid, {}))
         if note:
+            # Sent directly, never through the saved outbox: customer text stays out of the ledger.
             send_email(recipient, *note)
             seen[ref] = item["createdAt"]
             store.save()
@@ -142,7 +116,7 @@ def read_inbox(brand, platform, dest, store, now, api, recipient):
     store.save()
 
 
-def process_inbox(brand, targets, store, now, api, recipient):
-    for platform, dest in targets.items():
+def process_inbox(brand, destinations, store, now, api, recipient):
+    for platform, dest in destinations.items():
         if platform in ("instagram", "facebook"):
             read_inbox(brand, platform, dest, store, now, api, recipient)

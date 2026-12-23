@@ -1,0 +1,252 @@
+"""Acacia customer permission: before the preview, before the upload, and every day after."""
+
+import json
+from datetime import datetime, timedelta
+
+from base import SUNDAY, Mini
+
+from social.api import Blotato
+from social.planner import CT
+from social.runtime import Cycle, State
+
+
+class BeforeUpload(Mini):
+    def acacia_media(self):
+        return [s["post"]["content"]["mediaUrls"] for s in self.web.sent if s["post"]["accountId"].startswith("acacia")]
+
+    def test_an_unlabeled_job_never_reaches_the_preview(self):
+        for labels in (["photo ok pending"], ["after", "drone"], [], {"Photo OK": True}):
+            with self.subTest(labels=labels):
+                self.web.labels["701"] = labels
+                self.tick()
+                self.assertNotIn("/101.jpg", str(self.web.calls))
+                sources = [d["photo"] and d["photo"]["source"]["project_id"]
+                           for d in self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"]]
+                self.assertNotIn("701", sources)
+                (self.root / "state.json").unlink()
+
+    def test_label_removed_after_the_preview_is_never_uploaded(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.web.labels["702"] = ["Something else"]
+        self.tick()
+        self.assertEqual(set(self.statuses("acacia/2026-12-01").values()), {"held"})
+        self.assertEqual(len(self.acacia_media()), 18)
+        day = self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"][1]
+        self.assertEqual(day["photo"]["source"]["project_id"], "702")
+        pixels = self.repo.files[day["photo"]["link"].split("HEAD/")[1]]
+        self.assertNotIn(pixels, self.web.uploaded)
+        self.assertIn("withdrawn or changed", self.mail[-1][2])
+        self.web.labels["702"] = ["Photo OK"]  # relabeling later does not revive a held post
+        self.tick()
+        self.assertEqual(len(self.acacia_media()), 18)
+
+    def test_a_photo_that_changed_is_never_uploaded(self):
+        changes = {
+            "101": lambda: self.web.photos["101"].update(hash="new"),
+            "102": lambda: self.web.photos["102"].update(internal=True),
+            "103": lambda: self.web.photos["103"].update(project_id=707),  # another permitted job
+            "104": lambda: self.web.photos.pop("104"),
+            "105": lambda: self.web.photo_tags.update({"105": ["after", "drone", "face"]}),
+        }
+        self.tick()
+        self.comment("/approve " + self.code())
+        for change in changes.values():
+            change()
+        self.tick()
+        self.assertEqual(len(self.acacia_media()), 2 * 3)
+
+    def test_no_answer_from_companycam_waits(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.web.fail["GET", "/v2/projects/703"] = 503
+        self.assertFalse(self.tick())
+        self.assertEqual(self.statuses("acacia/2026-12-02"), {})
+        self.assertEqual(len(self.acacia_media()), 18)
+        self.web.fail.clear()
+        self.tick()
+        self.assertEqual(len(self.acacia_media()), 21)
+
+    def test_the_office_can_use_another_label(self):
+        self.cfg["brands"]["acacia"]["photoPermissionTag"] = " Office Release "
+        self.web.labels = {"701": ["photo ok"], "702": ["office release"]}
+        self.approved()
+        self.assertEqual(len(self.web.to("instagram", "acacia")), 1)
+
+
+class DailySweep(Mini):
+    def setUp(self):
+        super().setUp()
+        self.approved()
+        self.eden = {i for i, s in self.web.schedules.items() if s["draft"]["accountId"].startswith("eden")}
+        self.mail.clear()
+
+    def of_job(self, job):
+        media = {r["media"] for r in self.data["posts"].values() if r.get("project") == job}
+        return {i for i, s in self.web.schedules.items() if media & set(s["draft"]["content"]["mediaUrls"])}
+
+    def deletes(self):
+        return [c for c in self.web.calls if c[0] == "DELETE"]
+
+    def test_nothing_is_deleted_while_every_job_is_permitted(self):
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertEqual((self.deletes(), len(self.web.schedules), self.mail), ([], 35, []))
+        self.assertEqual(self.data["swept"], "2026-11-30")
+
+    def test_a_job_that_lost_its_label_loses_every_waiting_post(self):
+        doomed = self.of_job("704")
+        self.assertEqual(len(doomed), 3)
+        self.web.labels["704"] = []
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertEqual({c[2].split("/")[-1] for c in self.deletes()}, doomed)
+        self.assertEqual(len(self.web.schedules), 32)
+        self.assertLessEqual(self.eden, set(self.web.schedules))
+        self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"withdrawn"})
+        self.assertEqual(self.subjects(), ["Acacia · customer photo permission withdrawn"])
+        self.assertEqual(self.mail[0][2].count("Deleted: 2026-12-03"), 3)
+        self.tick()
+        self.assertEqual((len(self.deletes()), len(self.mail)), (3, 1))
+
+    def test_it_runs_once_a_day(self):
+        self.tick(SUNDAY + timedelta(days=1))
+        self.web.labels["704"] = []
+        self.tick(SUNDAY + timedelta(days=1, hours=5))
+        self.assertEqual(self.deletes(), [])
+        self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT))
+        self.assertEqual(len(self.deletes()), 3)
+
+    def test_posts_hank_moved_edited_or_copied_in_blotato_are_still_found(self):
+        moved, edited, copied = sorted(self.of_job("701"))
+        for i in (moved, edited, copied):
+            self.web.schedules[i]["scheduledAt"] = "2026-12-20T18:00:00Z"
+        self.web.schedules[edited]["draft"]["content"]["text"] = "New words"
+        self.web.schedules["copy"] = dict(self.web.schedules[copied])
+        self.web.labels["701"] = []
+        self.tick(datetime(2026, 12, 10, 6, tzinfo=CT))  # well after the original slot
+        self.assertEqual({c[2].split("/")[-1] for c in self.deletes()}, {moved, edited, copied, "copy"})
+        self.assertNotIn("copy", self.web.schedules)
+
+    def test_published_posts_are_left_and_named(self):
+        for i in self.of_job("701"):
+            self.web.publish(i)
+        # Hank moved one of Tuesday's three posts forward and it went out; its two siblings wait.
+        early = next(i for i in self.of_job("702")
+                     if self.web.schedules[i]["draft"]["target"]["targetType"] == "facebook")
+        self.web.publish(early)
+        self.web.labels.update({"701": [], "702": []})
+        self.assertTrue(self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT)))
+        self.assertEqual(len(self.deletes()), 2)
+        body = self.mail[0][2]
+        self.assertNotIn("job 701", body)  # its slot is over
+        self.assertEqual(body.count("Deleted: "), 2)
+        self.assertIn("ALREADY PUBLISHED, remove it on the platform: 2026-12-01 · facebook", body)
+        self.assertEqual(self.data["posts"]["acacia/2026-12-01/facebook"]["status"], "published")
+
+    def test_posts_hank_already_deleted_are_not_an_alarm(self):
+        for i in self.of_job("704"):
+            self.web.status[self.web.schedules.pop(i)["sid"]] = "in-progress"
+        self.web.labels["704"] = []
+        self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.mail[0][2].count("No longer in Blotato's calendar"), 3)
+
+    def test_a_post_blotato_still_holds_but_does_not_list_is_an_alarm(self):
+        gone = next(iter(self.of_job("704")))
+        self.web.schedules[gone]["draft"]["content"]["mediaUrls"] = ["https://storage.example.invalid/other.jpg"]
+        self.web.labels["704"] = []
+        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertIn("NOT FOUND, check Blotato's calendar", self.mail[0][2])
+        self.assertIn(gone, self.web.schedules)
+
+    def test_a_copy_that_cannot_be_deleted_is_an_alarm(self):
+        source = next(iter(self.of_job("704")))
+        copy = json.loads(json.dumps(self.web.schedules[source]))
+        copy["draft"]["target"]["targetType"] = "threads"
+        self.web.schedules["copy"] = copy
+        self.web.fail["DELETE", "/v2/schedules/copy"] = 500
+        self.web.labels["704"] = []
+        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertIn("a copy of a withdrawn photo", self.mail[0][2])
+
+    def test_no_answer_from_companycam_deletes_nothing_and_tries_again(self):
+        self.web.fail["GET", "/v2/projects/704"] = 503
+        self.web.labels["704"] = []
+        self.web.labels["705"] = []
+        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertEqual(len(self.deletes()), 3)  # job 705 only
+        self.assertEqual(self.data["swept"], "2026-11-29")
+        self.web.fail.clear()
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.deletes()), 6)
+        self.assertEqual(self.data["swept"], "2026-11-30")
+
+    def test_a_delete_that_fails_tells_hank_and_is_repeated(self):
+        self.web.labels["704"] = []
+        self.web.fail["DELETE", "/v2/schedules"] = 500
+        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertIn("NOT DELETED, delete it in Blotato's calendar now", self.mail[0][2])
+        self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"scheduled"})
+        count = len(self.mail)
+        self.tick()
+        self.assertEqual(len(self.mail), count)
+        self.web.fail.clear()
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.web.schedules), 32)
+        self.assertIn("Deleted: 2026-12-03", self.mail[-1][2])
+
+    def test_a_deleted_job_counts_as_withdrawn(self):
+        del self.web.labels["706"]
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertEqual(len(self.deletes()), 3)
+
+    def test_an_unknown_submission_that_did_arrive_is_swept(self):
+        for row in self.data["posts"].values():
+            if row.get("project") == "704":
+                row.update(status="uncertain", id=None)
+        self.write_ledger()
+        self.web.labels["704"] = []
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertEqual(len(self.deletes()), 3)
+
+    def write_ledger(self):
+        (self.root / "state.json").write_text(json.dumps(self.data))
+
+    def test_the_sweep_runs_before_and_without_github_or_claude(self):
+        self.web.labels["704"] = []
+
+        def down(*_):
+            raise RuntimeError("GitHub operation failed")
+
+        self.now = SUNDAY + timedelta(days=1)
+        with State(self.root) as store:
+            self.assertFalse(Cycle(self.cfg, store, Blotato("k"), down, None, lambda: self.now).run())
+        self.assertEqual(len(self.deletes()), 3)
+
+    def test_stay_eden_is_never_looked_up_or_touched(self):
+        self.web.labels = {}
+        before = len(self.web.calls)
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertEqual(set(self.web.schedules), self.eden)
+        self.assertEqual(set(self.statuses("eden").values()), {"scheduled"})
+        looked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
+        self.assertEqual(looked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
+        self.assertNotIn("eden", self.mail[0][2].lower())
+
+
+class EdenPhotos(Mini):
+    def test_needs_no_companycam_at_any_step(self):
+        self.web.fail["GET", "/v2/tags"] = 500  # CompanyCam is down: Acacia cannot be drafted
+        self.tick(SUNDAY.replace(hour=18))
+        self.comment("/approve " + self.code())
+        self.tick()
+        self.assertEqual(len(self.web.sent), 14)
+        self.tick(self.now + timedelta(days=1))
+        self.assertEqual(len(self.web.schedules), 14)
+
+    def test_a_file_changed_in_the_repository_is_not_uploaded(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.eden_file = None
+        self.tick()
+        self.assertEqual(self.web.to("facebook", "eden"), [])
+        self.assertEqual(len(self.web.to("facebook", "acacia")), 7)

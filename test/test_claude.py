@@ -1,10 +1,11 @@
 import json
 import os
 import tempfile
-import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+from base import Case
 
 from social.api import RemoteError
 from social.claude import SONNET, Claude, RunLimit
@@ -23,7 +24,7 @@ def response(model=SONNET, used_in=20, used_out=10):
     )
 
 
-class ClaudeContract(unittest.TestCase):
+class ClaudeContract(Case):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = self.enterContext(State(self.root))

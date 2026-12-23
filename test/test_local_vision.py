@@ -1,13 +1,14 @@
 import json
 import subprocess
-import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+from base import Case
 
 from social.media import FLAGS, visual_check
 
 
-class LocalVision(unittest.TestCase):
+class LocalVision(Case):
     def test_screen_in_local_process_and_discard_candidate_file(self):
         flags = dict.fromkeys(FLAGS, False)
         seen = []

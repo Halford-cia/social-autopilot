@@ -1,206 +1,164 @@
+"""Hank's approval, and the one hand-over to Blotato's calendar that follows it."""
+
+import re
 from datetime import datetime, timedelta
 
 from .api import RemoteError
-from .planner import caption, identity, preview, verify_copy
+from .planner import CODES, CT, caption, verify_copy
+
+# A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
+LEAD = timedelta(minutes=5)
+# Google Business Profile: stay under 25 posts per location per day, counting everything in Blotato.
+GBP_DAILY_MAX = 24
+# Answers that mean Blotato refused the post, so it does not exist and can be made by hand.
+REFUSED = (400, 401, 403, 404, 413, 422)
 
 
-def post_body(batch, day, platform, *, scheduled=False):
-    """The Publish Post body. Production sends at the slot, so `scheduledTime` is omitted and Blotato
-    publishes immediately (documented: no root `scheduledTime` and no `useNextFreeSlot`)."""
-    target = batch["targets"][platform]
-    options = {"targetType": platform}
+class BadApproval(ValueError):
+    """Hank commented /approve, but not in a form that is safe to act on."""
+
+
+def approve_lines(comments, owner):
+    return [
+        c for c in comments
+        if (c.get("user") or {}).get("id") == owner and str(c.get("body", "")).strip().lower().startswith("/approve")
+    ]
+
+
+def approval(comments, owner, token, batches):
+    """The (post id, platform) pairs Hank left out, or None while he has not approved.
+
+    Only his own comments count, and only his latest /approve line. It must never have been edited,
+    carry this preview's code and name only posts that exist: a drop list that cannot be read
+    approves nothing, so a post he meant to leave out is never scheduled.
+    """
+    mine = approve_lines(comments, owner)
+    if not mine:
+        return None
+    if mine[-1].get("edited") is not False:
+        raise BadApproval("the comment was edited; post a new one instead")
+    match = re.fullmatch(r"/approve\s+([0-9a-f]+)(?:\s+drop\b(.*))?", mine[-1]["body"].strip(), re.I | re.S)
+    if not match or match[1].lower() != token:
+        raise BadApproval("the line does not match the one in the preview")
+    if match[2] is None:
+        return set()
+    posts = {day["id"]: day["platforms"] for batch in batches for day in batch["days"]}
+    items = re.findall(r"[^\s,]+", match[2])
+    if not items:
+        raise BadApproval("no post is named after “drop”")
+    dropped = set()
+    for item in items:
+        post, dash, code = item.upper().partition("-")
+        feed = CODES.get(code.lower())
+        if post not in posts or (dash and feed not in posts[post]):
+            raise BadApproval(f"“{item[:20]}” is not a post in the preview")
+        dropped.update((post, p) for p in ([feed] if dash else posts[post]))
+    return dropped
+
+
+def post_body(batch, day, platform, media):
+    dest = batch["destinations"][platform]
+    target = {"targetType": platform}
     if platform == "facebook":
-        options["pageId"] = target["pageId"]
+        target["pageId"] = dest["pageId"]
     if platform == "googlebusiness":
-        options["locationId"] = target["locationId"]
+        target["locationId"] = dest["locationId"]
     return {
-        **({"scheduledTime": day["time"]} if scheduled else {}),
+        # Root level: inside `post` Blotato ignores it and publishes at once.
+        "scheduledTime": day["time"],
         "post": {
-            "accountId": target["accountId"],
-            "target": options,
+            "accountId": dest["accountId"],
+            "target": target,
             "content": {
                 "text": caption(batch["brand"], day, platform),
                 "platform": platform,
-                "mediaUrls": [day["media"]] if day["media"] else [],
+                "mediaUrls": [media] if media else [],
             },
         },
     }
 
 
-def approves(comment, owner, token):
-    """Hank's own comment, never edited by anyone, with the exact command for this batch."""
-    return (
-        (comment.get("user") or {}).get("id") == owner
-        and comment.get("edited") is False
-        and str(comment.get("body", "")).strip() == "/approve " + token
-    )
+def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_count):
+    """Hand one approved brand week to Blotato as scheduled posts. True once every post is settled.
 
-
-# Rows stay in the local ledger until their slot arrives and are then sent for immediate publication,
-# in the same cycle that rechecked the approval or the autoPublish switch, the preview, the
-# destination and the photo source. Nothing waits in Blotato's queue, so a later switch-off, closed
-# issue or withdrawn photo always reaches every post that has not gone out. (Blotato documents no
-# link from a submission to its schedule, so a queued post could not be cancelled reliably.)
-# SUBMIT_AHEAD stays zero in production; unit tests of other guards raise it to submit early.
-SUBMIT_AHEAD = timedelta(0)
-# A slot is still sent this long after its time (a 15-minute cycle, plus a missed or slow one).
-# Later than that it expires and is never posted late.
-LATE_GRACE = timedelta(minutes=30)
-
-
-def record_confirmation(state, brand, shown, now):
-    """Keep each confirmed destination with the time it took effect, for the Monday digest.
-
-    A destination confirmed before this history existed is kept first, with no start time: it counts
-    from the beginning until the next confirmation of that feed. A later approval of a different
-    destination starts it at the moment the approval was applied (no post goes there earlier).
+    current: destinations Blotato reports now. recheck(source): "ok" | "held" | "retry" for the photo
+    and, for Acacia, the customer's permission. photo(sha): the approved JPEG kept on the Mini.
+    gbp_count(date): posts the Google location already has that day. Each post is claimed in the
+    ledger before it is sent, so an unknown outcome is never sent twice.
     """
-    history = state.setdefault("destinationHistory", {}).setdefault(brand, {})
-    before = state.get("approvedDestinations", {}).get(brand, {})
-    for platform, dest in shown.items():
-        if not isinstance(dest, dict):
-            continue
-        entries = history.setdefault(platform, [])
-        if not entries and isinstance(before.get(platform), dict) and before[platform] != dest:
-            entries.append({"since": None, "destination": dict(before[platform])})
-        if not entries or entries[-1]["destination"] != dest:
-            entries.append({"since": now.isoformat() if entries else None, "destination": dict(dest)})
-
-
-def bound(shown, target):
-    """The preview verified this destination and it carries the configured IDs."""
-    return (isinstance(shown, dict) and isinstance(target, dict) and bool(shown.get("name"))
-            and all(shown.get(k) == v for k, v in target.items()))
-
-
-def publish(
-    batch,
-    state,
-    save,
-    now,
-    auto,
-    owner,
-    issue_body,
-    comments,
-    send,
-    clock=None,
-    *,
-    current=None,
-    recheck=None,
-    ahead=None,
-    targets=None,
-    token=None,
-):
-    """Claim before sending. An unknown POST outcome needs operator reconciliation.
-
-    current: destinations Blotato reports now ({platform: {IDs..., "name"}}). A row is only sent to a
-    destination the approved preview verified, with the same name and IDs Blotato reports now; a
-    destination the preview marked held never receives a post. recheck(day) -> "ok" | "held" |
-    "retry" confirms a photo's source is still eligible and unchanged. targets: the destinations
-    configured now; a platform whose configured IDs differ from the batch's is left to the
-    replacement preview for the corrected destination (no ledger entry here). A row is sent once its
-    slot arrives (`ahead`, default SUBMIT_AHEAD = 0) and expires LATE_GRACE after it. token: the
-    applied token of a correction recovered from its issue (its held ID was never shown there).
-    """
-    ahead = SUBMIT_AHEAD if ahead is None else ahead
     verify_copy(batch)
-    brand, week = batch["brand"], batch["week"]
-    token = token or identity(batch)
-    approved = any(approves(c, owner, token) for c in comments)
-    prior = set(w for w in state["approvals"].get(brand, []) if w < week)
-    shown = batch.get("destinations") or {}
-    confirmed = state.setdefault("approvedDestinations", {})
-    # The feeds this preview still owns. A feed whose configured destination changed belongs to its
-    # replacement preview: this one sends nothing there, and approving it confirms nothing there.
-    owned = [p for p in batch["targets"] if targets is None or targets.get(p) == batch["targets"][p]]
-    mine = {p: d for p, d in shown.items() if p in owned}
-    if preview(batch, token) != issue_body:
-        return
-    differs = set()
-    if not approved:
-        # A replacement preview promises a hold until its own approval, so autoPublish never sends it.
-        if batch.get("replaces") or auto is not True or len(prior) < 2:
-            return
-        # An automatic week only goes to the destinations Hank last confirmed on his phone, checked
-        # feed by feed: a feed the preview held (not verified when it was built) stays held as the
-        # preview says, a feed whose verified destination differs from the confirmation waits for an
-        # approval, and the brand's other feeds post.
-        differs = {p for p, d in mine.items() if d != confirmed.get(brand, {}).get(p)}
-    applied = state.setdefault("appliedApprovals", {}).setdefault(brand, [])
-    if approved and token not in applied:
-        # Hank approves a batch. Each approval is applied once, so an older approved preview that is
-        # still open never takes back a destination Hank confirmed later. Delivery failures and
-        # expired slots have their own ledger.
-        state["approvals"][brand] = sorted({*state["approvals"].get(brand, []), week})
-        if mine:
-            record_confirmation(state, brand, mine, now)
-            before = confirmed.get(brand, {})
-            if batch.get("replaces"):
-                # A replacement preview confirms only the corrected destinations it names.
-                confirmed[brand] = {**before, **mine}
+    brand, posts, uploads, settled = batch["brand"], store.data["posts"], store.data["uploads"], True
+
+    def settle(key, day, status, **more):
+        posts[key] = dict(status=status, due=day["time"], **more)
+        store.save()
+
+    for day in batch["days"]:
+        slot = f"{brand}/{day['time'][:10]}"
+        due = datetime.fromisoformat(day["time"])
+        ready = []
+        for platform in day["platforms"]:
+            key = f"{slot}/{platform}"
+            if key in posts:
+                continue
+            if (day["id"], platform) in dropped:
+                settle(key, day, "dropped")
+            elif due - clock() < LEAD:
+                settle(key, day, "missed")
+            elif platform not in current:
+                settled = False  # Blotato does not show the account now; try again until the slot
+            elif current[platform] != batch["destinations"][platform]:
+                settle(key, day, "held", reason="the connected account is not the one in the preview")
+            elif platform == "googlebusiness" and gbp_count(due.astimezone(CT).date()) >= GBP_DAILY_MAX:
+                settle(key, day, "held", reason=f"the Google location already has {GBP_DAILY_MAX} posts that day")
             else:
-                # The feeds it owns take what it shows (a held feed is no longer confirmed); a feed
-                # that moved to a replacement keeps whatever that replacement's approval confirmed.
-                confirmed[brand] = {**{p: d for p, d in before.items() if p not in owned}, **mine}
-        applied.append(token)
-        save()
-    writes = state["writes"]
-    verdicts = {}
+                ready.append((key, platform))
+        if not ready:
+            continue
+        origin, media = {}, None
+        if day["photo"]:
+            source = day["photo"]["source"]
+            verdict = recheck(source)
+            if verdict == "retry":
+                settled = False
+                continue
+            if verdict != "ok":
+                for key, _ in ready:
+                    settle(key, day, "held", reason="the photo or its permission was withdrawn or changed")
+                continue
+            # One upload per post number. Its address is unique, which is how the daily sweep finds
+            # the scheduled posts later, even after Hank edits or moves them in Blotato.
+            if slot not in uploads:
+                uploads[slot] = api.upload(photo(day["photo"]["sha"]))
+                store.save()
+            media = uploads[slot]
+            origin = dict(media=media, project=source.get("project_id"))
+        for key, platform in ready:
+            settle(key, day, "uncertain", **origin)
+            try:
+                result = api.post("/posts", post_body(batch, day, platform, media))
+            except RemoteError as exc:
+                if exc.status == 429:  # a documented refusal: nothing was created
+                    del posts[key]
+                    store.save()
+                    return False
+                if exc.status in REFUSED:
+                    settle(key, day, "refused", reason=f"Blotato refused it (HTTP {exc.status})", **origin)
+                    continue
+                raise
+            row = posts[key]
+            row["id"] = result.get("postSubmissionId")
+            when = result.get("scheduledTime")
+            if row["id"] and when and datetime.fromisoformat(when) == due:
+                row["status"] = "scheduled"
+            store.save()
+    return settled
+
+
+def close_out(batch, store):
+    """The week is over: whatever was still waiting was missed."""
     for day in batch["days"]:
         for platform in day["platforms"]:
-            key = "/".join((brand, day["time"][:10], platform))
-            if key in writes:
-                continue
-            target = batch["targets"].get(platform)
-            if targets is not None and targets.get(platform) != target:
-                continue  # the configured destination changed: its replacement preview covers it
-            if platform in differs:
-                continue  # automatic week: this feed's destination is not the one Hank confirmed
-            due = datetime.fromisoformat(day["time"])
-            moment = max(now, clock()) if clock else now
-            if moment - due > LATE_GRACE:
-                writes[key] = {"status": "expired"}
-                save()
-                continue
-            if due - now > ahead:
-                continue  # not yet: the cycle at the slot rechecks everything and sends
-            if target is None or not bound(shown.get(platform), target):
-                continue  # held in the preview: nothing is ever sent there for this week
-            if current is None or current.get(platform) is None:
-                continue  # not verified now; retry on a later cycle until the slot passes
-            if current[platform] != shown[platform]:
-                writes[key] = {"status": "held", "reason": "destination", "due": day["time"], "batch": token}
-                save()
-                continue
-            if day["media"] and recheck is not None:
-                if day["time"] not in verdicts:
-                    verdicts[day["time"]] = recheck(day)
-                verdict = verdicts[day["time"]]
-                if verdict == "retry":
-                    continue
-                if verdict != "ok":
-                    writes[key] = {"status": "held", "reason": "source", "due": day["time"], "batch": token}
-                    save()
-                    continue
-            scheduled = due > (max(now, clock()) if clock else now)  # only when a test raises `ahead`
-            payload = post_body(batch, day, platform, scheduled=scheduled)
-            writes[key] = {"status": "uncertain", "due": day["time"], "batch": token}
-            save()
-            try:
-                result = send(payload)
-            except RemoteError as exc:
-                if exc.status == 429:  # documented rejection, safe to try on a later tick
-                    del writes[key]
-                    save()
-                raise
-            if result.get("postSubmissionId"):
-                writes[key]["id"] = result["postSubmissionId"]
-                if not scheduled:
-                    # Documented: an immediate publish answers with no scheduledTime.
-                    if not result.get("scheduledTime"):
-                        writes[key]["status"] = "accepted"
-                elif result.get("scheduledTime") and datetime.fromisoformat(result["scheduledTime"]) == due:
-                    writes[key]["status"] = "accepted"
-            save()
-    if differs:
-        return differs
+            key = f"{batch['brand']}/{day['time'][:10]}/{platform}"
+            store.data["posts"].setdefault(key, {"status": "missed", "due": day["time"]})
+    store.save()

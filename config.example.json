@@ -7,7 +7,6 @@
   "edenRepo": "~/str/abenteuer-stays",
   "brands": {
     "acacia": {
-      "autoPublish": false,
       "photoPermissionTag": "Photo OK",
       "targets": {
         "instagram": {
@@ -24,7 +23,6 @@
       }
     },
     "eden": {
-      "autoPublish": false,
       "targets": {
         "instagram": {
           "accountId": "<eden-instagram>"

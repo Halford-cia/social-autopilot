@@ -7,7 +7,7 @@ from pathlib import Path
 
 PINS = {
     "eden": "2c3b87e9aecb6dbca889ee4844265b9aa85895fbf070dd028954e3445bd6c259",
-    "acacia": "b509cd735086e3cef1493a6490fda8ed0935092b564c5778342ae7b8e50be1e0",
+    "acacia": "49e37898f87b41b6b6552efe87b7317fe9fca285e2bcac52e51221c11733e2fd",
     "audit": "8807e5921a16b9843e5bb044e3d40f1111e0a435b445c3030834b33131acf7e5",
 }
 

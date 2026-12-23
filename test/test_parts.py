@@ -1,0 +1,272 @@
+"""Transport, approvals repository, ledger, config, captions and the command line."""
+
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from base import JPEG, Case, config
+
+from social import cli
+from social.api import Blotato, pages
+from social.claude import SONNET
+from social.editorial import CARDS, PATTERNS, material, validate_caption
+from social.issues import Issues
+from social.mail import send_email
+from social.planner import caption, identity, plan, render, verify_copy
+from social.runtime import State, check_destinations, validate_config
+from social.sources import blob_sha, check, validate_sources
+from social.writing import write_week
+
+WEEK = date(2026, 11, 30)
+PHOTO = {"sha": "0" * 64, "link": "https://example.invalid/a.jpg", "source": {}}
+
+
+def names(brand):
+    return {p: dict(t, name=p) for p, t in config()["brands"][brand]["targets"].items()}
+
+
+def week(brand, photo=PHOTO, start=WEEK, **options):
+    return plan(brand, start, lambda _: photo, names(brand), **options)
+
+
+class Transport(Case):
+    def test_upload_sends_clean_bytes_and_no_key_to_storage(self):
+        ticket = {"presignedUrl": "https://storage.example/u?sig=x", "publicUrl": "https://storage.example/a.jpg"}
+        send = Mock(side_effect=[ticket, b""])
+        self.assertEqual(Blotato("fixture", send).upload(JPEG), "https://storage.example/a.jpg")
+        one, two = send.call_args_list
+        self.assertEqual(one.args[0:2], ("POST", "https://backend.blotato.com/v2/media/uploads"))
+        self.assertEqual(json.loads(one.args[3]), {"filename": "photo.jpg"})
+        self.assertNotIn("blotato-api-key", two.args[2])
+        self.assertEqual(two.args[3], JPEG)
+
+    def test_only_posts_uploads_and_schedule_deletes_can_be_written(self):
+        send = Mock()
+        client = Blotato("fixture", send)
+        for path in ("/comments", "/messages", "/reviews", "/comments/c/reply"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                client.post(path, {})
+        for path in ("/schedules", "/schedules/", "/schedules/a/b", "/posts/a", "/users/me/accounts/a"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                client.delete(path)
+        send.assert_not_called()
+        client.delete("/schedules/a")
+        self.assertEqual(send.call_args.args[:2], ("DELETE", "https://backend.blotato.com/v2/schedules/a"))
+
+    def test_cursor_repetition_fails(self):
+        with self.assertRaises(ValueError):
+            list(pages(Mock(return_value={"items": [1], "cursor": "same"}), "/schedules"))
+
+    def test_mail_text_and_recipient_travel_only_on_stdin(self):
+        text = 'Olá! "Question"\nWhat about Friday?'
+        with patch("social.mail.subprocess.run") as run:
+            send_email("operator@example.invalid", "Subject", text)
+            for bad in (None, "nobody", "a@b, c@d"):
+                with self.assertRaises(ValueError):
+                    send_email(bad, "Subject", text)
+        run.assert_called_once()
+        self.assertNotIn("operator@", str(run.call_args.args))
+        self.assertNotIn("Friday", str(run.call_args.args))
+        self.assertEqual(json.loads(run.call_args.kwargs["input"])["body"], text)
+        self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+
+class Repository(Case):
+    def issues(self):
+        issues = Issues.__new__(Issues)
+        issues.base, issues.web, issues.actor = "repos/owner/ops", "https://github.com/owner/ops", 9
+        return issues
+
+    def read(self, comments=(), **edit):
+        issue = {"body": "preview", "state": "OPEN", "author": {"databaseId": 9},
+                 "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": list(comments)}} | edit
+        with patch.object(Issues, "api", return_value={"data": {"repository": {"issue": issue}}}):
+            return self.issues().read(5)
+
+    CLEAN = dict(lastEditedAt=None, editor=None, includesCreatedEdit=False)
+
+    def test_only_an_open_unedited_preview_is_returned(self):
+        self.assertEqual(self.read(**self.CLEAN)[0], "preview")
+        for change in [dict(lastEditedAt="2099-12-01T10:00:00Z"), dict(editor={"login": "x"}),
+                       dict(includesCreatedEdit=True), dict(state="CLOSED"), dict(author={"databaseId": 8})]:
+            self.assertEqual(self.read(**self.CLEAN | change), ("", []))
+        self.assertEqual(self.read(), ("", []))  # GitHub did not report the edit state
+
+    def test_comment_edits_are_marked(self):
+        def edited(**edit):
+            node = dict(body="/approve x", createdAt="2026-11-28T12:00:00Z", author={"databaseId": 123}, **edit)
+            return self.read([node], **self.CLEAN)[1][0]["edited"]
+
+        self.assertIs(edited(**self.CLEAN), False)
+        self.assertTrue(edited(**self.CLEAN | {"editor": {"login": "moderator"}}))
+        self.assertTrue(edited())
+
+    def test_a_public_repository_is_refused(self):
+        with patch.object(Issues, "api", return_value={"private": False, "id": 9}), self.assertRaises(ValueError):
+            Issues("owner/ops")
+
+    def test_photo_is_stored_once_and_a_different_file_is_refused(self):
+        path = "photos/2026-11-30/a.jpg"
+        with patch("social.issues.subprocess.run") as run:
+            run.return_value = Mock(returncode=0, stdout="{}")
+            link = self.issues().photo(path, JPEG)
+            self.assertEqual(link, "https://github.com/owner/ops/blob/HEAD/" + path)
+            self.assertIn("PUT", run.call_args.args[0])
+            self.assertEqual(base64.b64decode(json.loads(run.call_args.kwargs["input"])["content"]), JPEG)
+            for sha, fails in [(blob_sha(JPEG), False), ("other", True)]:
+                run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout=json.dumps({"sha": sha}))]
+                if fails:
+                    with self.assertRaises(RuntimeError):
+                        self.issues().photo(path, JPEG)
+                else:
+                    self.assertEqual(self.issues().photo(path, JPEG), link)
+
+
+class Setup(Case):
+    def test_lock_restart_and_later_ledger_fields(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with State(root) as store:
+            store.data["posts"]["row"] = {"status": "uncertain"}
+            store.save()
+            with self.assertRaises(BlockingIOError), State(root):
+                pass
+        saved = json.loads((root / "state.json").read_text())
+        del saved["outbox"]
+        (root / "state.json").write_text(json.dumps(saved))
+        with State(root) as store:
+            self.assertEqual((store.data["posts"]["row"]["status"], store.data["outbox"]), ("uncertain", []))
+
+    def test_config(self):
+        validate_config(config())
+        for change in [
+            lambda c: c.update(approverId=0),
+            lambda c: c.update(notificationEmail="<Hank's private email>"),
+            lambda c: c["brands"]["acacia"].update(photoPermissionTag=" "),
+            lambda c: c["brands"]["eden"]["targets"].update(instagram=c["brands"]["acacia"]["targets"]["instagram"]),
+            lambda c: c["brands"]["acacia"]["targets"].pop("googlebusiness"),
+            lambda c: c["brands"]["eden"]["targets"]["facebook"].update(pageId="<eden-page>"),
+        ]:
+            cfg = config()
+            change(cfg)
+            with self.assertRaises(ValueError):
+                validate_config(cfg)
+        with self.assertRaises(ValueError):
+            validate_config(cli.load_example())  # placeholders are not a config
+
+    def test_a_destination_named_for_the_other_brand_is_left_out(self):
+        cfg = config()
+        api = Mock()
+        targets = cfg["brands"]["eden"]["targets"]
+        accounts = [dict(id=targets["instagram"]["accountId"], platform="instagram", username="acacia_roofing"),
+                    dict(id=targets["facebook"]["accountId"], platform="facebook")]
+        page = dict(id=targets["facebook"]["pageId"], accountId=targets["facebook"]["accountId"], name="Stay Eden")
+        api.get.side_effect = lambda path: {"items": [page] if path.endswith("subaccounts") else accounts}
+        resolved, problems = check_destinations("eden", cfg, api)
+        self.assertEqual(resolved, {"facebook": dict(targets["facebook"], name="Stay Eden")})
+        self.assertEqual(problems, [("instagram", "named for the other brand")])
+
+    def test_sweep_command_needs_no_repository_or_claude(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "config.json").write_text(json.dumps(config()))
+        with (
+            patch.object(sys, "argv", ["social", "sweep", "--config", str(root / "config.json")]),
+            patch("social.cli.DATA", root),
+            patch("social.cli.secret", return_value="k"),
+            patch("social.cli.Issues", side_effect=AssertionError("GitHub call")),
+            patch("social.cli.Blotato") as api,
+            patch("builtins.print"),
+        ):
+            api.return_value.get.return_value = {"items": []}
+            self.assertEqual(cli.main(), 0)
+        api.return_value.get.assert_called_once_with("/schedules")
+
+    def test_demo_is_offline(self):
+        out = cli.demo(WEEK)
+        self.assertIn("Stay Eden", out)
+        self.assertIn("Acacia Roofing", out)
+        self.assertIn("mock", out.lower())
+
+
+class Captions(Case):
+    def test_plan_and_preview(self):
+        for brand, feeds in [("eden", 2), ("acacia", 3)]:
+            batch = week(brand)
+            self.assertEqual(len({d["text"] for d in batch["days"]}), 7)
+            self.assertTrue(all(len(d["platforms"]) == feeds for d in batch["days"]))
+            self.assertIn("/approve " + identity([batch]), render([batch]))
+            verify_copy(batch)
+            batch["days"][1]["text"] += " Our guest said this is the best!"
+            with self.assertRaises(ValueError):
+                verify_copy(batch)
+        with self.assertRaises(ValueError):
+            week("eden", start=date(2026, 12, 1))
+
+    def test_no_photo_no_instagram_and_daylight_saving(self):
+        batch = week("acacia", None, date(2027, 3, 8))
+        self.assertEqual((batch["days"][0]["time"][-6:], batch["days"][-1]["time"][-6:]), ("-06:00", "-05:00"))
+        self.assertEqual(batch["days"][0]["platforms"], ["facebook", "googlebusiness"])
+
+    def test_code_covers_text_photo_time_account_and_ending(self):
+        code = identity([week("eden")])
+        self.assertEqual(code, identity([week("eden")]))
+        self.assertNotEqual(code, identity([week("eden", PHOTO | {"sha": "1" * 64})]))
+        for change in (lambda b: b["days"][0].update(time="x"), lambda b: b["destinations"]["facebook"].update(pageId="x")):
+            batch = week("eden")
+            change(batch)
+            self.assertNotEqual(code, identity([batch]))
+        with patch("social.planner.BOOK", "https://example.org/new"):
+            self.assertNotEqual(code, identity([week("eden")]))
+
+    def test_claude_captions_must_stay_on_the_reviewed_facts(self):
+        good = [d["text"] for d in week("eden")["days"]]
+        good[0] = (
+            "Which would you pick first, a long soak or a suspended king bed? Treehouse Serenity Dome has room for two."
+        )
+        writer = Mock()
+        writer.generate.return_value = json.dumps(good)
+        self.assertEqual(write_week("eden", WEEK, list(range(7)), writer), good)
+        self.assertEqual(writer.generate.call_args.args[0], SONNET)
+        for brand in ("eden", "acacia"):
+            texts = [d["text"] for d in week(brand)["days"]]
+            for bad in [texts[:-1], texts[::-1], [texts[0] + " Only $75!"] + texts[1:]]:
+                writer.generate.return_value = json.dumps(bad)
+                with self.assertRaises(ValueError):
+                    write_week(brand, WEEK, list(range(7)), writer)
+
+    def test_source_drift_blocks(self):
+        with self.assertRaises(ValueError):
+            validate_sources("eden", b"updated brief")
+
+    def test_acacia_marketing_facts_accept_every_caption_and_reject_banned_claims(self):
+        cfg = cli.load_example()
+        if not Path(cfg["acaciaRepo"]).expanduser().is_dir():
+            self.skipTest("Acacia facts checkout is not installed")
+        rendered = set()
+        for card, (_, original) in enumerate(CARDS["acacia"]):
+            entry = material("acacia", card)
+            variants = {original, entry["fact"]}
+            for pattern in PATTERNS["acacia"]:
+                hook = pattern.format(a=entry["topics"][0])
+                variants.update([hook + " " + entry["fact"], entry["fact"] + " " + hook])
+            for text in variants:
+                validate_caption("acacia", card, text)
+                rendered.add(caption("acacia", {"text": text}, "facebook"))
+        check("acacia", cfg, rendered)
+        for banned in ("Every inspection starts on the roof.", "What the adjuster pays upfront is all you get."):
+            with self.subTest(claim=banned), self.assertRaises(subprocess.CalledProcessError):
+                check("acacia", cfg, [banned])
+
+
+class Runbook(Case):
+    def test_pause_survives_a_login_and_warns_about_the_sweep(self):
+        text = (Path(__file__).parents[1] / "README.md").read_text()
+        pause, resume = text.split("To pause the Mini", 1)[1].split("To resume", 1)
+        self.assertLess(pause.index("launchctl disable"), pause.index("launchctl bootout"))
+        self.assertIn("permission sweep", pause)
+        resume = resume.split("```", 2)[1]
+        self.assertLess(resume.index("launchctl enable"), resume.index("launchctl bootstrap"))

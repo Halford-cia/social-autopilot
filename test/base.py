@@ -1,0 +1,270 @@
+"""Offline fixtures. The real adapters run against simulated Blotato, CompanyCam, GitHub and Mail.
+
+Every test has a time limit, and a real connection or an unexpected program fails the test.
+"""
+
+import json
+import os
+import signal
+import sys
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from social.api import Blotato
+from social.cli import DemoWriter, load_example
+from social.planner import CT
+from social.runtime import Cycle, State
+
+HANK = 123
+JPEG = b"\xff\xd8\xff mock screened pixels "
+PROGRAMS = {"git", "node", "sw_vers", "uname", "sysctl", "file"}
+
+
+def offline(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        raise RuntimeError("Network access in an offline test")
+    if event == "subprocess.Popen" and os.path.basename(os.fsdecode(args[0])) not in PROGRAMS:
+        raise RuntimeError("Unexpected program in an offline test")
+
+
+sys.addaudithook(offline)
+
+
+class Case(unittest.TestCase):
+    LIMIT = 30  # seconds per test
+
+    def run(self, result=None):
+        def late(*_):
+            raise TimeoutError(f"Test ran over {self.LIMIT} seconds")
+
+        previous = signal.signal(signal.SIGALRM, late)
+        signal.alarm(self.LIMIT)
+        try:
+            return super().run(result)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+def config():
+    cfg = load_example()
+    cfg.update(approverId=HANK, operationsRepo="owner/ops", notificationEmail="operator@example.invalid")
+    for brand, block in cfg["brands"].items():
+        for platform, dest in block["targets"].items():
+            for field in dest:
+                dest[field] = f"{brand}-{platform}-{field}"
+    return cfg
+
+
+class Web:
+    """Simulated Blotato and CompanyCam, behind the real request code."""
+
+    def __init__(self, test, cfg):
+        self.test, self.cfg = test, cfg
+        self.calls = []  # (method, host, path)
+        self.fail = {}  # (method, path prefix) -> HTTP status, or 0 for no answer
+        self.names = {b: {p: f"{b} {p}" for p in cfg["brands"][b]["targets"]} for b in cfg["brands"]}
+        self.schedules, self.status, self.sent, self.uploaded = {}, {}, [], []
+        self.listed = []  # extra rows for GET /posts
+        self.comments, self.messages = [], []
+        self.labels = {str(n): ["Photo OK"] for n in range(701, 708)}
+        self.photos = {
+            str(n): dict(
+                id=n, project_id=n + 600, updated_at=10, hash="abc", internal=False,
+                uris=[dict(type="original", uri=f"https://cdn.companycam.com/{n}.jpg")],
+            )
+            for n in range(101, 108)
+        }
+        self.photo_tags = {n: ["after", "drone"] for n in self.photos}
+
+    def open(self, request, timeout):
+        url = urlsplit(request.full_url)
+        method, path = request.get_method(), url.path
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        self.calls.append((method, url.hostname, path))
+        for (verb, prefix), status in self.fail.items():
+            if verb == method and path.startswith(prefix):
+                if not status:
+                    raise TimeoutError
+                raise HTTPError(request.full_url, status, "mock", {}, None)
+        body = json.loads(request.data) if request.data and url.hostname == "backend.blotato.com" else request.data
+        handler = {
+            "backend.blotato.com": self.blotato,
+            "storage.example.invalid": self.storage,
+            "api.companycam.com": self.companycam,
+            "cdn.companycam.com": lambda *_: b"original",
+        }.get(url.hostname)
+        if handler is None:
+            self.test.fail("Unexpected host " + str(url.hostname))
+        answer = handler(method, path, query, body)
+        if answer is None:
+            raise HTTPError(request.full_url, 404, "mock", {}, None)
+        return BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+
+    def storage(self, method, path, query, body):
+        self.test.assertEqual(method, "PUT")
+        self.uploaded.append(body)
+        return b""
+
+    def blotato(self, method, path, query, body):
+        path = path.removeprefix("/v2")
+        targets = {(b, p): t for b, block in self.cfg["brands"].items() for p, t in block["targets"].items()}
+        if (method, path) == ("GET", "/users/me/accounts"):
+            return {"items": [
+                dict(id=t["accountId"], platform=p, username=self.names[b][p])
+                for (b, p), t in targets.items() if p in self.names[b]
+            ]}
+        if method == "GET" and path.endswith("/subaccounts"):
+            return {"items": [
+                dict(id=t.get("pageId") or t.get("locationId"), accountId=t["accountId"], name=self.names[b][p])
+                for (b, p), t in targets.items()
+                if len(t) > 1 and p in self.names[b] and path.split("/")[4] == t["accountId"]
+            ]}
+        if (method, path) == ("POST", "/media/uploads"):
+            n = sum(c[2] == "/v2/media/uploads" for c in self.calls)
+            address = f"https://storage.example.invalid/{n}.jpg"
+            return {"presignedUrl": address + "?sig=x", "publicUrl": address}
+        if (method, path) == ("POST", "/posts"):
+            self.sent.append(body)
+            sid = f"submission-{len(self.sent)}"
+            when = datetime.fromisoformat(body["scheduledTime"]).astimezone(UTC).isoformat().replace("+00:00", "Z")
+            # A schedule has its own ID, and Blotato does not return it here.
+            self.schedules[f"schedule-{len(self.sent)}"] = dict(draft=body["post"], scheduledAt=when, sid=sid)
+            self.status[sid] = "scheduled"
+            return {"postSubmissionId": sid, "scheduledTime": when}
+        if (method, path) == ("GET", "/schedules"):
+            rows = [dict(id=i, account=None, draft=s["draft"], scheduledAt=s["scheduledAt"])
+                    for i, s in self.schedules.items()]
+            start = int(query.get("cursor", 0))
+            page = {"items": rows[start:start + 4], "count": str(len(rows))}
+            return page | ({"cursor": str(start + 4)} if start + 4 < len(rows) else {})
+        if method == "DELETE" and path.startswith("/schedules/"):
+            gone = self.schedules.pop(path.split("/")[2], None)
+            if gone is None:
+                return None
+            self.status[gone["sid"]] = "in-progress"  # documented answer for an ID it cannot match
+            return b""
+        if (method, path) == ("GET", "/posts"):
+            return {"items": self.listed}
+        if method == "GET" and path.startswith("/posts/"):
+            sid = path.split("/")[2]
+            return {"postSubmissionId": sid, "status": self.status.get(sid, "in-progress")}
+        if (method, path) in (("GET", "/comments"), ("GET", "/messages")):
+            rows = self.comments if path == "/comments" else self.messages
+            return {"items": [r for r in rows if all(r[k] == query[k] for k in ("platform", "accountId"))]}
+        self.test.fail(f"Unexpected Blotato call {method} {path}")
+
+    def companycam(self, method, path, query, body):
+        self.test.assertEqual(method, "GET")
+        parts = path.removeprefix("/v2/").split("/")
+        if parts == ["tags"]:
+            return [{"id": "1", "value": "after"}, {"id": "2", "value": "drone"}]
+        if parts == ["photos"]:
+            self.test.assertEqual(query["tag_ids"], "2")
+            return list(self.photos.values())
+        if parts[0] == "photos" and parts[-1] == "tags":
+            return [{"value": t} for t in self.photo_tags[parts[1]]]
+        if parts[0] == "photos":
+            return self.photos.get(parts[1])
+        if parts[0] == "projects" and parts[-1] == "labels":
+            found = self.labels.get(parts[1])
+            return [{"value": label} for label in found] if isinstance(found, list) else found
+        self.test.fail("Unexpected CompanyCam call " + path)
+
+    def publish(self, schedule_id):
+        """The slot arrives in Blotato."""
+        self.status[self.schedules.pop(schedule_id)["sid"]] = "published"
+
+    def to(self, platform, brand=None):
+        return [s for s in self.sent if s["post"]["target"]["targetType"] == platform
+                and (brand is None or s["post"]["accountId"].startswith(brand))]
+
+
+class Repo:
+    """Simulated private approvals repository."""
+
+    def __init__(self):
+        self.titles, self.bodies, self.comments, self.files = {}, {}, {}, {}
+
+    def ensure(self, title, body):
+        if title not in self.titles:
+            self.titles[title] = len(self.titles) + 1
+            self.bodies[self.titles[title]] = body
+        return self.titles[title]
+
+    def read(self, number):
+        return self.bodies[number], self.comments.get(number, [])
+
+    def link(self, number):
+        return f"https://github.example.invalid/owner/ops/issues/{number}"
+
+    def photo(self, path, data):
+        self.files[path] = data
+        return "https://github.example.invalid/owner/ops/blob/HEAD/" + path
+
+
+SUNDAY = datetime(2026, 11, 29, 9, tzinfo=CT)
+
+
+class Mini(Case):
+    """Drives whole cycles the way launchd does."""
+
+    def setUp(self):
+        self.cfg = config()
+        self.web, self.repo = Web(self, self.cfg), Repo()
+        self.now = SUNDAY
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mail, self.inbox_mail = [], []
+        self.eden_file = b"eden file"
+        opener = self.enterContext(patch("social.api.build_opener"))
+        opener.return_value.open.side_effect = self.web.open
+        for name, value in {
+            "social.runtime.secret": lambda name: "fixture",
+            "social.media.sanitize": self.screen,
+            "social.media.git_bytes": lambda *_, **__: self.eden_file,
+            "social.media.refresh_repo": lambda _: None,
+            "social.runtime.refresh_repo": lambda _: None,
+            "social.mail.send_email": lambda *note: self.mail.append(note),
+            "social.inbox.send_email": lambda *note: self.inbox_mail.append(note),
+        }.items():
+            self.enterContext(patch(name, side_effect=value))
+        self.facts = self.enterContext(patch("social.runtime.check"))
+
+    screened = 0
+
+    def screen(self, data, brand):
+        self.screened += 1
+        return JPEG + f"{brand} {self.screened}".encode()
+
+    def tick(self, now=None):
+        self.now = now or self.now
+        with State(self.root) as store:
+            ok = Cycle(self.cfg, store, Blotato("fixture"), lambda: self.repo, DemoWriter(), lambda: self.now).run()
+            self.data = store.data
+        return ok
+
+    def comment(self, body, *, user=HANK, edited=False, issue=1):
+        self.repo.comments.setdefault(issue, []).append(
+            {"user": {"id": user}, "body": body, "createdAt": self.now.isoformat(), "edited": edited}
+        )
+
+    def code(self, index=0):
+        return self.data["previews"][index]["code"]
+
+    def approved(self, drop=""):
+        """Draft on Sunday, then Hank approves on his phone."""
+        self.tick()
+        self.comment("/approve " + self.code() + drop)
+        return self.tick(self.now + timedelta(minutes=15))
+
+    def subjects(self):
+        return [m[1] for m in self.mail]
+
+    def statuses(self, prefix=""):
+        return {k: r["status"] for k, r in self.data["posts"].items() if k.startswith(prefix)}

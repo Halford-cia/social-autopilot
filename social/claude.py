@@ -11,7 +11,7 @@ RATES = {SONNET: (2000, 10000)}
 
 
 class RunLimit(RuntimeError):
-    """Abort the entire tick, including work for the other brand."""
+    """The Claude budget is spent: no more drafting. Approvals and the permission sweep go on."""
 
 
 def validate_limits(limits):
