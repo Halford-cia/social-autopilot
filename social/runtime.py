@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from urllib.parse import quote
@@ -12,19 +13,21 @@ from .api import pages, request, secret
 from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, queue_email, valid_address
-from .media import companycam, media_picker, project_permission, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, captions, identity, last_slot, plan, render
+from .media import companycam, media_picker, photo_ref, project_permission, recheck_company, recheck_repo
+from .planner import BRANDS, CT, FEEDS, LABELS, captions, has_posts, identity, last_slot, plan, render
 from .sources import check, refresh_repo
 from .sweep import sweep
-from .workflow import BadApproval, approval, approve_lines, close_out, schedule
+from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, schedule
 from .writing import write_week
 
 LEDGER = {
     "drafts": {},  # brand/week: captions, then the batch
     "previews": [],  # one per issue: week, brands, code, exact body, state
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
-    "uploads": {},  # brand/date: the photo's Blotato address
-    "swept": None,  # the last Central Time date the permission sweep finished
+    "uploads": {},  # brand/date/photo fingerprint: the photo's Blotato address
+    "accounts": {},  # brand: {platform: the IDs and name Hank confirmed}
+    "removed": [],  # photos Hank took out for good
+    "redraft": [],  # weeks Hank asked a new preview for
     "outbox": [],
     "mailed": {},
     "inboxSince": {},
@@ -100,7 +103,7 @@ def permission_tag(cfg):
     return cfg["brands"]["acacia"].get("photoPermissionTag", "Photo OK")
 
 
-def check_destinations(brand, cfg, api):
+def reported_destinations(brand, cfg, api):
     """({platform: configured IDs plus the name Blotato reports}, [(platform, problem)]).
 
     A destination that is missing, unnamed or named for the other brand is left out and the rest keep
@@ -133,6 +136,49 @@ def check_destinations(brand, cfg, api):
         else:
             resolved[platform] = dict(target, name=name)
     return resolved, problems
+
+
+def check_destinations(brand, cfg, api, confirmed):
+    """The reported destinations, keeping only those equal, by ID and name, to what Hank confirmed."""
+    reported, problems = reported_destinations(brand, cfg, api)
+    resolved = {}
+    for platform, dest in reported.items():
+        if platform not in confirmed:
+            problems.append((platform, "not confirmed yet"))
+        elif confirmed[platform] != dest:
+            problems.append((platform, "not the account you confirmed"))
+        else:
+            resolved[platform] = dest
+    return resolved, problems
+
+
+NEW_PREVIEW = ".venv/bin/python -m social.cli new-preview"
+
+
+def request_preview(store, today, week=None):
+    """Retire a week's previews and drafts, so the next cycle drafts it again under a new code.
+
+    Returns the week, or None when there is nothing to replace. Whatever reached Blotato, or may have,
+    stays claimed and is not offered again. Posts that were never created there are open again.
+    """
+    data = store.data
+    known = {p["week"] for p in data["previews"]} | {key.split("/")[1] for key in data["drafts"]}
+    current = [w for w in known if date.fromisoformat(w) + timedelta(days=7) > today and week in (None, w)]
+    if not current:
+        return None
+    week = max(current)
+    for preview in data["previews"]:
+        if preview["week"] == week:
+            preview["state"] = "replaced"
+    end = (date.fromisoformat(week) + timedelta(days=7)).isoformat()
+    for key, row in list(data["posts"].items()):
+        if week <= key.split("/")[1] < end and row["status"] in ("held", "refused", "dropped", "missed"):
+            del data["posts"][key]
+    for brand in BRANDS:
+        data["drafts"].pop(f"{brand}/{week}", None)
+    data["redraft"] = sorted({week, *data["redraft"]})
+    store.save()
+    return week
 
 
 NOT_SCHEDULED = {
@@ -189,12 +235,14 @@ class Cycle:
 
     def destinations(self, brand):
         if brand not in self.found:
-            resolved, problems = check_destinations(brand, self.cfg, self.api)
+            confirmed = self.store.data["accounts"].get(brand, {})
+            resolved, problems = check_destinations(brand, self.cfg, self.api, confirmed)
             for platform, problem in problems:
                 self.tell(
                     f"Social · {BRANDS[brand]} · {LABELS[platform]} is {problem}",
-                    "Nothing new is scheduled there until it is fixed. Reconnect it in Blotato and compare the "
-                    "IDs with `python -m social.cli accounts`.",
+                    "Nothing new is scheduled there until it is fixed. Check the connection in Blotato and the ID "
+                    "in config.json (`.venv/bin/python -m social.cli accounts` lists them). If the account itself is "
+                    "new or was renamed, run `.venv/bin/python -m social.cli confirm-accounts`.",
                     once=f"{self.today}/{brand}/{platform}",
                 )
             self.found[brand] = resolved
@@ -202,11 +250,9 @@ class Cycle:
 
     # Permission
 
-    def permissions(self, *, force=False):
-        today = self.today.isoformat()
-        if self.store.data["swept"] == today and not force:
-            return
-        reader = []
+    def permissions(self, *, manual=False):
+        """Every cycle, for every photo still in the calendar. Returns (lines, finished)."""
+        today, reader = self.today.isoformat(), []
 
         def permitted(job):
             if not reader:
@@ -217,16 +263,14 @@ class Cycle:
         if lines:
             seen = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
             self.tell(
-                "Acacia · customer photo permission withdrawn",
-                f"These jobs no longer carry the “{permission_tag(self.cfg)}” label in CompanyCam:\n\n"
-                + "\n".join(lines),
+                "Social · posts with a withdrawn photo",
+                f"The CompanyCam job no longer carries the “{permission_tag(self.cfg)}” label, or you removed the "
+                "photo:\n\n" + "\n".join(lines),
                 once=f"{today}/sweep/{seen}",
             )
-        if finished:
-            self.store.data["swept"] = today
         self.store.save()
-        if finished:
-            return
+        if finished or manual:  # a manual check reports in the terminal: it does not repeat by itself
+            return lines, finished
         self.failed = True
         self.tell(
             "Acacia · photo permission sweep is not finished",
@@ -234,9 +278,12 @@ class Cycle:
             "15 minutes. If the next post must not go out, delete it in Blotato's calendar.",
             once=f"{today}/sweep",
         )
+        return lines, finished
 
     def recheck(self, source):
         """The photo behind an approved post must still be there, unchanged and, for Acacia, permitted."""
+        if photo_ref(source) in self.store.data["removed"]:
+            return "held"
         try:
             if source["kind"] == "companycam":
                 verdict = recheck_company(
@@ -265,26 +312,57 @@ class Cycle:
 
     def approvals(self):
         for preview in self.store.data["previews"]:
-            if preview["state"] == "open":
+            if preview["state"] in ("open", "approved"):
                 self.step("approval", self.read_approval, preview)
-            if preview["state"] == "approved":
-                self.hand_over(preview)
+            if preview["state"] in ("cancelled", "replaced") and "issue" in preview and "shut" not in preview:
+                self.step("approval", self.shut, preview)
 
     def read_approval(self, preview):
+        """One look at the issue per cycle, also while approved posts still wait. A failed look raises
+        and is tried again; a closed or edited issue ends the preview for good."""
         batches = self.batches(preview)
         if max(map(last_slot, batches)) < self.clock():
-            preview["state"] = "expired"
-            self.store.save()
+            if preview["state"] == "approved":
+                self.hand_over(preview)  # reports what was missed
+            else:
+                preview["state"] = "expired"
+                self.store.save()
+            return
+        if identity(batches) != preview["code"]:
+            self.cancel(preview, "The tool was updated and its wording is no longer what the preview shows.")
             return
         self.open_preview(preview)
         body, comments = self.issues.read(preview["issue"])
         if body != preview["body"]:
-            self.tell(
-                f"Social · the preview for {preview['week']} is closed or was edited",
-                "It cannot be approved, and nothing from it will be scheduled.",
-                once=f"{preview['code']}/closed",
-            )
+            self.cancel(preview, "Its GitHub issue was closed or edited.")
             return
+        if preview["state"] == "open":
+            self.read_comments(preview, batches, comments)
+        if preview["state"] == "approved":
+            self.hand_over(preview)
+
+    def cancel(self, preview, why):
+        rows = self.store.data["posts"]
+        sent = sum(
+            rows.get(f"{b['brand']}/{day['time'][:10]}/{p}", {}).get("status") in ("scheduled", "uncertain")
+            for b in self.batches(preview) for day in b["days"] for p in day["platforms"]
+        )
+        preview["state"] = "cancelled"  # saved together with the email, before the email goes out
+        self.tell(
+            f"Social · the preview for {preview['week']} is cancelled",
+            why + " Nothing more from it will be scheduled. It can never be used again, even if it is reopened.\n\n"
+            + (f"{sent} of its posts are already in Blotato, or may be, and stay there. Delete them in its calendar if they "
+               "must not go out.\n\n" if sent else "")
+            + f"For a new preview of that week, run this on the Mini:\n{NEW_PREVIEW} --week {preview['week']}",
+            once=f"{preview['code']}/cancelled",
+        )
+
+    def shut(self, preview):
+        self.issues.close(preview["issue"])
+        preview["shut"] = True
+        self.store.save()
+
+    def read_comments(self, preview, batches, comments):
         try:
             dropped = approval(comments, self.cfg["approverId"], preview["code"], batches)
         except BadApproval as exc:
@@ -364,8 +442,8 @@ class Cycle:
     # Drafting
 
     def target_week(self):
-        """Sunday prepares the next week. Monday can still catch up. A start on any other day
-        prepares the next full week."""
+        """The week to draft without being asked. Sunday prepares the next week. Monday can still catch
+        up. A start on any other day prepares the next full week."""
         monday = self.today - timedelta(days=self.today.weekday())
         if self.today.weekday() == 0:
             return monday
@@ -375,16 +453,34 @@ class Cycle:
         return None
 
     def weekly(self):
-        start = self.target_week()
-        if start is None:
-            return
+        start, asked = self.target_week(), [date.fromisoformat(w) for w in self.store.data["redraft"]]
+        for week in asked:
+            if self.today >= week + timedelta(days=7) or self.prepare(week):
+                self.store.data["redraft"].remove(week.isoformat())
+                self.store.save()
+        if start and start not in asked:
+            self.prepare(start)
+
+    def prepare(self, start):
+        """Draft and show one week. True once every brand is shown or has nothing left to post."""
         week, drafts = start.isoformat(), self.store.data["drafts"]
         for brand in BRANDS:
             if "batch" not in drafts.get(f"{brand}/{week}", {}):
                 self.step(f"{BRANDS[brand]} draft", self.draft, brand, start)
-        shown = {b for p in self.store.data["previews"] if p["week"] == week for b in p["brands"]}
+        # A cancelled preview still counts as shown: only Hank asks for another one.
+        shown = {
+            b for p in self.store.data["previews"] if p["week"] == week and p["state"] != "replaced"
+            for b in p["brands"]
+        }
         ready = [b for b in BRANDS if "batch" in drafts.get(f"{b}/{week}", {})]
-        fresh = [b for b in ready if b not in shown]
+        empty = [b for b in ready if not has_posts(drafts[f"{b}/{week}"]["batch"])]
+        fresh = [b for b in ready if b not in shown and b not in empty]
+        if len(empty) == len(BRANDS):
+            self.tell(
+                f"Social · nothing left to approve for the week of {week}",
+                "Every post of that week is already in Blotato, or its time has passed.",
+                once=f"{identity([drafts[f'{b}/{week}']['batch'] for b in empty])}/empty",
+            )
         # One preview for both brands. If one brand cannot be drafted, the other stops waiting at 6 PM.
         waits = len(ready) < len(BRANDS) and self.today.weekday() == 6 and self.clock().astimezone(CT).hour < 18
         if fresh and not waits:
@@ -394,12 +490,15 @@ class Cycle:
             self.store.data["previews"].append(preview)
             self.store.save()
             self.open_preview(preview)
+            shown |= set(fresh)
+        return shown | set(empty) >= set(BRANDS)
 
     def open_preview(self, preview):
         if "issue" in preview:
             return
         title = f"Social · week of {preview['week']} · " + " + ".join(BRANDS[b] for b in preview["brands"])
-        preview["issue"] = self.issues.ensure(title, preview["body"])
+        # The code is in the title, so a new preview never finds the issue of an old one.
+        preview["issue"] = self.issues.ensure(f"{title} · {preview['code']}", preview["body"])
         self.store.save()
         self.tell(
             title + " · ready to approve",
@@ -421,7 +520,12 @@ class Cycle:
                 self.store.save()
             return draft["captions"]
 
-        pick = media_picker(brand, cfg, secret("COMPANYCAM_API_KEY") if brand == "acacia" else None)
+        company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
+        pick = media_picker(brand, cfg, company_key, removed=self.store.data["removed"])
+
+        def taken(when, platform):
+            row = f"{brand}/{when.date().isoformat()}/{platform}"
+            return row in self.store.data["posts"] or when - self.clock() < LEAD
 
         def media(source):
             picked = pick(source)
@@ -435,7 +539,8 @@ class Cycle:
             link = self.issues.photo(f"photos/{start.isoformat()}/{sha[:24]}.jpg", picked["jpeg"])
             return dict(sha=sha, link=link, source=picked["source"])
 
-        batch = plan(brand, start, media, destinations, compose=compose)
+        batch = plan(brand, start, media, destinations, compose=compose, taken=taken)
+        batch["nonce"] = secrets.token_hex(8)  # the same week drafted again never gets the same code
         check(brand, cfg, captions(batch))
         draft["batch"] = batch
         self.store.save()
@@ -449,7 +554,7 @@ class Cycle:
     def purge(self):
         """Delete local photos no pending week needs."""
         closed = {
-            f"{b}/{p['week']}" for p in self.store.data["previews"] if p["state"] in ("done", "expired")
+            f"{b}/{p['week']}" for p in self.store.data["previews"] if p["state"] in ("done", "expired", "cancelled")
             for b in p["brands"]
         }
         keep = {

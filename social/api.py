@@ -1,7 +1,6 @@
 """Small REST adapters. Exception text never includes a response body, URL or key."""
 
 import json
-import os
 import subprocess
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -35,8 +34,7 @@ def request(method, url, headers=None, data=None, *, raw=False):
 
 
 def secret(name):
-    if name != "ANTHROPIC_API_KEY" and (value := os.environ.get(name)):
-        return value
+    """Keychain only. A key left in a shell could belong to another account."""
     result = subprocess.run(
         ["/usr/bin/security", "find-generic-password", "-s", "social-autopilot/" + name, "-w"],
         capture_output=True,

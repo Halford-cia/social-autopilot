@@ -279,6 +279,11 @@ def companycam(key, fetch):
     return page, rows
 
 
+def photo_ref(source):
+    """One name per source photo, for the ledger's list of photos Hank removed."""
+    return f"companycam/{source['id']}" if source["kind"] == "companycam" else f"repo/{source['path']}"
+
+
 def photo_version(photo):
     """CompanyCam's own change stamp plus the MD5 of the image file."""
     return f"{photo.get('updated_at')}/{photo.get('hash')}"
@@ -362,9 +367,9 @@ def recheck_repo(source, repo):
     return "ok" if data is not None and blob_sha(data) == source.get("blob") else "held"
 
 
-def media_picker(brand, config, company_key=None):
+def media_picker(brand, config, company_key=None, removed=()):
     """pick(card source) -> {"jpeg": screened pixels, "source": where they came from} or None.
-    Nothing is uploaded here."""
+    Nothing is uploaded here. removed: photos Hank took out, which are never picked again."""
     photos = None
     if brand == "acacia":
         tag = config["brands"]["acacia"].get("photoPermissionTag", DEFAULT_PERMISSION_TAG)
@@ -376,6 +381,8 @@ def media_picker(brand, config, company_key=None):
     def pick(source):
         if photos is not None:
             for url, origin in photos:
+                if photo_ref(origin) in removed:
+                    continue
                 try:
                     data = request("GET", url, raw=True)
                 except RemoteError:
@@ -385,6 +392,8 @@ def media_picker(brand, config, company_key=None):
         else:
             for i in (2, 3, 4, 1):
                 path = f"public/images/{source}-{i}.webp"
+                if photo_ref({"kind": "repo", "path": path}) in removed:
+                    continue
                 data = git_bytes(config["edenRepo"], path, missing_ok=True)
                 if data is None:
                     continue  # an unavailable candidate; repository failures still raise

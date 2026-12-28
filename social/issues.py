@@ -54,6 +54,9 @@ class Issues:
             self.cache[title] = issue["number"]
         return self.cache[title]
 
+    def close(self, number):
+        self.api(f"{self.base}/issues/{number}", {"state": "closed"}, method="PATCH")
+
     def link(self, number):
         return f"{self.web}/issues/{number}"
 
@@ -80,8 +83,9 @@ class Issues:
         REST comments expose no editor, so moderators' edits are read from GraphQL. A comment counts
         as unedited only when GitHub reports no edit time, no editor and no creation edit. The bot
         never edits an issue's text, so the body is returned only under the same test: an edited
-        preview (or one whose edit state GitHub does not report) reads as empty, like a closed issue,
-        and approves nothing.
+        preview (or one whose edit state GitHub does not report) reads as empty, and so does an issue
+        that is closed or was ever closed. The caller then cancels the preview for good. A read that
+        fails raises instead, and is tried again.
         """
         owner, name = self.base.split("/")[1:3]
         comments, cursor, body = [], None, ""
@@ -95,7 +99,7 @@ class Issues:
             issue = data["data"]["repository"]["issue"]
             if (issue.get("author") or {}).get("databaseId") != self.actor or issue["state"] != "OPEN":
                 return "", []
-            if not unedited(issue):
+            if not unedited(issue) or (issue.get("timelineItems") or {}).get("nodes") != []:
                 return "", []
             body = issue["body"]
             block = issue["comments"]
@@ -123,6 +127,7 @@ ACTOR = "...on User{databaseId} ...on Bot{databaseId}"
 READ = (
     "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name)"
     "{issue(number:$number){body state lastEditedAt includesCreatedEdit editor{login} author{" + ACTOR + "}"
+    " timelineItems(first:1,itemTypes:[CLOSED_EVENT]){nodes{__typename}}"
     " comments(first:100,after:$after)"
     "{pageInfo{hasNextPage endCursor} nodes{body createdAt lastEditedAt includesCreatedEdit"
     " editor{login} author{" + ACTOR + "}}}}}}"

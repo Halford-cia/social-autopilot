@@ -195,6 +195,7 @@ class Repo:
 
     def __init__(self):
         self.titles, self.bodies, self.comments, self.files = {}, {}, {}, {}
+        self.closed = set()
 
     def ensure(self, title, body):
         if title not in self.titles:
@@ -204,6 +205,9 @@ class Repo:
 
     def read(self, number):
         return self.bodies[number], self.comments.get(number, [])
+
+    def close(self, number):
+        self.closed.add(number)
 
     def link(self, number):
         return f"https://github.example.invalid/owner/ops/issues/{number}"
@@ -239,6 +243,20 @@ class Mini(Case):
         }.items():
             self.enterContext(patch(name, side_effect=value))
         self.facts = self.enterContext(patch("social.runtime.check"))
+        self.confirm()
+
+    def save(self):
+        (self.root / "state.json").write_text(json.dumps(self.data))
+
+    def confirm(self, keep=False):
+        """Hank has confirmed the accounts Blotato reports now. Without keep, the ledger starts over."""
+        self.data = self.data if keep else {}
+        self.data["accounts"] = {
+            b: {p: dict(t, name=("@" if p == "instagram" else "") + self.web.names[b][p])
+                for p, t in block["targets"].items()}
+            for b, block in self.cfg["brands"].items()
+        }
+        self.save()
 
     screened = 0
 
@@ -266,6 +284,10 @@ class Mini(Case):
         self.tick()
         self.comment("/approve " + self.code() + drop)
         return self.tick(self.now + timedelta(minutes=15))
+
+    def shown(self):
+        """The issue titles, without the code each one ends with."""
+        return [t.rsplit(" · ", 1)[0] for t in self.repo.titles]
 
     def subjects(self):
         return [m[1] for m in self.mail]

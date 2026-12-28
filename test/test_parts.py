@@ -18,7 +18,7 @@ from social.editorial import CARDS, PATTERNS, material, validate_caption
 from social.issues import Issues
 from social.mail import send_email
 from social.planner import caption, identity, plan, render, verify_copy
-from social.runtime import State, check_destinations, validate_config
+from social.runtime import State, reported_destinations, validate_config
 from social.sources import blob_sha, check, validate_sources
 from social.writing import write_week
 
@@ -88,12 +88,14 @@ class Repository(Case):
         with patch.object(Issues, "api", return_value={"data": {"repository": {"issue": issue}}}):
             return self.issues().read(5)
 
-    CLEAN = dict(lastEditedAt=None, editor=None, includesCreatedEdit=False)
+    CLEAN = dict(lastEditedAt=None, editor=None, includesCreatedEdit=False, timelineItems={"nodes": []})
 
     def test_only_an_open_unedited_preview_is_returned(self):
         self.assertEqual(self.read(**self.CLEAN)[0], "preview")
         for change in [dict(lastEditedAt="2099-12-01T10:00:00Z"), dict(editor={"login": "x"}),
-                       dict(includesCreatedEdit=True), dict(state="CLOSED"), dict(author={"databaseId": 8})]:
+                       dict(includesCreatedEdit=True), dict(state="CLOSED"), dict(author={"databaseId": 8}),
+                       dict(timelineItems={"nodes": [{"__typename": "ClosedEvent"}]}),  # closed, then reopened
+                       dict(timelineItems=None)]:
             self.assertEqual(self.read(**self.CLEAN | change), ("", []))
         self.assertEqual(self.read(), ("", []))  # GitHub did not report the edit state
 
@@ -105,6 +107,12 @@ class Repository(Case):
         self.assertIs(edited(**self.CLEAN), False)
         self.assertTrue(edited(**self.CLEAN | {"editor": {"login": "moderator"}}))
         self.assertTrue(edited())
+
+    def test_a_dead_preview_is_closed(self):
+        with patch("social.issues.subprocess.run", return_value=Mock(returncode=0, stdout="{}")) as run:
+            self.issues().close(5)
+        self.assertEqual(run.call_args.args[0], ["gh", "api", "repos/owner/ops/issues/5", "--method", "PATCH", "--input", "-"])
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"state": "closed"})
 
     def test_a_public_repository_is_refused(self):
         with patch.object(Issues, "api", return_value={"private": False, "id": 9}), self.assertRaises(ValueError):
@@ -166,7 +174,7 @@ class Setup(Case):
                     dict(id=targets["facebook"]["accountId"], platform="facebook")]
         page = dict(id=targets["facebook"]["pageId"], accountId=targets["facebook"]["accountId"], name="Stay Eden")
         api.get.side_effect = lambda path: {"items": [page] if path.endswith("subaccounts") else accounts}
-        resolved, problems = check_destinations("eden", cfg, api)
+        resolved, problems = reported_destinations("eden", cfg, api)
         self.assertEqual(resolved, {"facebook": dict(targets["facebook"], name="Stay Eden")})
         self.assertEqual(problems, [("instagram", "named for the other brand")])
 

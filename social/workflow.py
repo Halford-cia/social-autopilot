@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timedelta
 
 from .api import RemoteError
+from .media import photo_ref
 from .planner import CODES, CT, caption, verify_copy
 
 # A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
@@ -126,13 +127,14 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 for key, _ in ready:
                     settle(key, day, "held", reason="the photo or its permission was withdrawn or changed")
                 continue
-            # One upload per post number. Its address is unique, which is how the daily sweep finds
+            # One upload per post number and photo. Its address is unique, which is how the sweep finds
             # the scheduled posts later, even after Hank edits or moves them in Blotato.
-            if slot not in uploads:
-                uploads[slot] = api.upload(photo(day["photo"]["sha"]))
+            pixels = f"{slot}/{day['photo']['sha']}"
+            if pixels not in uploads:
+                uploads[pixels] = api.upload(photo(day["photo"]["sha"]))
                 store.save()
-            media = uploads[slot]
-            origin = dict(media=media, project=source.get("project_id"))
+            media = uploads[pixels]
+            origin = dict(media=media, project=source.get("project_id"), photo=photo_ref(source))
         for key, platform in ready:
             settle(key, day, "uncertain", **origin)
             try:

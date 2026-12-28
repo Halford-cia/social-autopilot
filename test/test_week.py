@@ -21,7 +21,7 @@ class BeforeApproval(Mini):
 
     def test_one_preview_shows_every_post_and_nothing_reaches_blotato(self):
         self.assertTrue(self.tick())
-        self.assertEqual(list(self.repo.titles), ["Social · week of 2026-11-30 · Stay Eden + Acacia Roofing"])
+        self.assertEqual(self.shown(), ["Social · week of 2026-11-30 · Stay Eden + Acacia Roofing"])
         body = self.repo.bodies[1]
         for post in [f"{p}{n}" for p in "AE" for n in range(1, 8)]:
             self.assertIn(f"### {post} · ", body)
@@ -77,7 +77,8 @@ class BeforeApproval(Mini):
             self.repo.bodies[1] = body
             self.tick()
         self.assert_nothing_in_blotato()
-        self.assertEqual(len([s for s in self.subjects() if "closed or was edited" in s]), 1)
+        self.assertEqual(len([s for s in self.subjects() if "is cancelled" in s]), 1)
+        self.assertEqual(self.repo.closed, {1})
 
     def test_an_unapproved_week_expires(self):
         self.tick()
@@ -190,7 +191,7 @@ class Approval(Mini):
     def test_a_different_account_after_the_preview_gets_nothing(self):
         self.tick()
         self.comment("/approve " + self.code())
-        self.web.names["eden"]["facebook"] = "Another Page"
+        self.web.names["eden"]["facebook"] = "Another Page"  # not the one Hank confirmed: waits
         del self.web.names["acacia"]["googlebusiness"]  # not reported now: waits, then posts when it is back
         self.tick()
         self.assertEqual(self.web.to("facebook", "eden"), [])
@@ -199,6 +200,10 @@ class Approval(Mini):
         self.web.names["acacia"]["googlebusiness"] = "acacia googlebusiness"
         self.tick()
         self.assertEqual(len(self.web.to("googlebusiness")), 7)
+        self.confirm(keep=True)  # Hank confirms the new Page, but this preview showed the old one
+        self.tick()
+        self.assertEqual(self.web.to("facebook", "eden"), [])
+        self.assertEqual(set(self.statuses("eden/2026-12-01").values()), {"scheduled", "held"})
         self.assertEqual(self.data["previews"][0]["state"], "done")
 
     def test_the_facts_check_guards_the_hand_over(self):
@@ -281,11 +286,11 @@ class Drafting(Mini):
         self.tick()
         self.assertEqual(self.repo.titles, {})
         self.tick(SUNDAY.replace(hour=18))
-        self.assertEqual(list(self.repo.titles), ["Social · week of 2026-11-30 · Stay Eden"])
+        self.assertEqual(self.shown(), ["Social · week of 2026-11-30 · Stay Eden"])
         self.assertIn("Social · Acacia Roofing draft needs attention", self.subjects())
         self.facts.side_effect = None  # Acacia is fixed on Monday and gets its own preview
         self.tick(SUNDAY + timedelta(days=1))
-        self.assertEqual(list(self.repo.titles)[1], "Social · week of 2026-11-30 · Acacia Roofing")
+        self.assertEqual(self.shown()[1], "Social · week of 2026-11-30 · Acacia Roofing")
 
     def test_first_start_midweek_prepares_the_next_full_week_only(self):
         for day in (3, 4, 7, 8, 9):  # Thursday, Friday, Monday, Tuesday, Wednesday

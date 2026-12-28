@@ -1,4 +1,4 @@
-"""Acacia customer permission: before the preview, before the upload, and every day after."""
+"""Acacia customer permission: before the preview, before the upload, and every cycle after."""
 
 import json
 from datetime import datetime, timedelta
@@ -23,7 +23,7 @@ class BeforeUpload(Mini):
                 sources = [d["photo"] and d["photo"]["source"]["project_id"]
                            for d in self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"]]
                 self.assertNotIn("701", sources)
-                (self.root / "state.json").unlink()
+                self.confirm()  # a fresh ledger
 
     def test_label_removed_after_the_preview_is_never_uploaded(self):
         self.tick()
@@ -74,7 +74,7 @@ class BeforeUpload(Mini):
         self.assertEqual(len(self.web.to("instagram", "acacia")), 1)
 
 
-class DailySweep(Mini):
+class Sweep(Mini):
     def setUp(self):
         super().setUp()
         self.approved()
@@ -91,7 +91,6 @@ class DailySweep(Mini):
     def test_nothing_is_deleted_while_every_job_is_permitted(self):
         self.tick(SUNDAY + timedelta(days=1))
         self.assertEqual((self.deletes(), len(self.web.schedules), self.mail), ([], 35, []))
-        self.assertEqual(self.data["swept"], "2026-11-30")
 
     def test_a_job_that_lost_its_label_loses_every_waiting_post(self):
         doomed = self.of_job("704")
@@ -102,18 +101,17 @@ class DailySweep(Mini):
         self.assertEqual(len(self.web.schedules), 32)
         self.assertLessEqual(self.eden, set(self.web.schedules))
         self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"withdrawn"})
-        self.assertEqual(self.subjects(), ["Acacia · customer photo permission withdrawn"])
+        self.assertEqual(self.subjects(), ["Social · posts with a withdrawn photo"])
         self.assertEqual(self.mail[0][2].count("Deleted: 2026-12-03"), 3)
         self.tick()
         self.assertEqual((len(self.deletes()), len(self.mail)), (3, 1))
 
-    def test_it_runs_once_a_day(self):
-        self.tick(SUNDAY + timedelta(days=1))
-        self.web.labels["704"] = []
-        self.tick(SUNDAY + timedelta(days=1, hours=5))
-        self.assertEqual(self.deletes(), [])
-        self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT))
-        self.assertEqual(len(self.deletes()), 3)
+    def test_every_cycle_asks_again_for_every_job_still_on_the_calendar(self):
+        for minutes in (0, 15, 30):
+            before = len(self.web.calls)
+            self.tick(SUNDAY + timedelta(days=1, minutes=minutes))
+            asked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
+            self.assertEqual(asked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
 
     def test_posts_hank_moved_edited_or_copied_in_blotato_are_still_found(self):
         moved, edited, copied = sorted(self.of_job("701"))
@@ -137,7 +135,7 @@ class DailySweep(Mini):
         self.assertTrue(self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT)))
         self.assertEqual(len(self.deletes()), 2)
         body = self.mail[0][2]
-        self.assertNotIn("job 701", body)  # its slot is over
+        self.assertEqual(body.count("ALREADY PUBLISHED, remove it on the platform: 2026-11-30"), 3)
         self.assertEqual(body.count("Deleted: "), 2)
         self.assertIn("ALREADY PUBLISHED, remove it on the platform: 2026-12-01 · facebook", body)
         self.assertEqual(self.data["posts"]["acacia/2026-12-01/facebook"]["status"], "published")
@@ -174,11 +172,9 @@ class DailySweep(Mini):
         self.web.labels["705"] = []
         self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
         self.assertEqual(len(self.deletes()), 3)  # job 705 only
-        self.assertEqual(self.data["swept"], "2026-11-29")
         self.web.fail.clear()
         self.assertTrue(self.tick())
         self.assertEqual(len(self.deletes()), 6)
-        self.assertEqual(self.data["swept"], "2026-11-30")
 
     def test_a_delete_that_fails_tells_hank_and_is_repeated(self):
         self.web.labels["704"] = []
