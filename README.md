@@ -45,8 +45,10 @@ An email with a link arrives when the preview is ready. It is a GitHub issue in 
 The Mini reads the issue every 15 minutes. It then emails what was scheduled, and what was not and why.
 
 - Before the approval the Mini only reads from Blotato (accounts, calendar, inbox). No caption, photo or post goes there. The screened preview photos are stored in the private approvals repository.
-- **To correct an approval, comment a new `/approve` line.** The Mini reads the latest line again in every cycle, for the posts it has not sent yet. An approved post is sent once, at the next cycle, unless posting is on hold. After that, change its words or time in Blotato's calendar.
-- **A post you leave out in any `/approve` line stays out,** also if a later line does not name it. If it was already in Blotato, the Mini deletes it there and emails you. This works until the week's last post, as long as the issue is open. To get a post back, ask for a [new preview](#get-a-new-preview).
+- **To correct an approval, comment a new `/approve` line.** The Mini reads the latest line again in every cycle, for the posts it has not sent yet. **If you delete the newest line, the posts not sent yet wait** and an email says so. An older line never takes its place: comment a new one. An approved post is sent once, at the next cycle, unless posting is on hold. After that, change its words or time in Blotato's calendar.
+- **A post you leave out in any `/approve` line stays out,** also if a later line does not name it. If it was already in Blotato, the Mini deletes it there and emails you, also if you moved or reworded it. This works until the week's last post, as long as the issue is open. To get a post back, ask for a [new preview](#get-a-new-preview).
+- **The Mini knows each of its posts by Blotato's own ID, and deletes a dropped post by that ID only.** If the ID is missing or no longer in the calendar, the email says **NOT SURE**: nothing was deleted, and the slot stays taken. Look for the post in Blotato's calendar and on the platform, and delete it there yourself. A copy you made of the post is not deleted; the email names copies with the same photo on that feed as **STILL WAITING**.
+- **The code in the line is checked first.** A line with the code of another week does nothing, in either week, and an email says where it belongs. A line with a wrong or missing code leaves nothing out either, and as the latest line it holds back what was not sent yet.
 - Only a new, unedited comment from Hank's account counts, and the latest `/approve` line decides. If it cannot be read or was deleted, nothing more is scheduled and an email says why.
 - **Closing the issue or editing its text cancels the preview for good.** Reopening it does nothing. So leave it open until the email says the week is in Blotato. If it is closed while some posts still wait, those are not scheduled. Posts already in Blotato stay there, and the email says how many.
 - A late approval schedules only the posts still at least 5 minutes away.
@@ -60,7 +62,7 @@ The Mini reads the issue every 15 minutes. It then emails what was scheduled, an
 
 Use it after a cancelled preview, after correcting an account, or if you want another draft. The old preview is closed and its code can no longer approve anything. The new one arrives by email after the next cycle, and it needs its own approval.
 
-Posts already in Blotato, marked **UNKNOWN** or taken out for permission stay as they are and are not offered again. The new preview lists them at the top, and so does the email after its approval. Posts that were dropped, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
+Posts already in Blotato, marked **UNKNOWN** or **NOT SURE**, or taken out for permission stay as they are and are not offered again. The new preview lists them at the top, and so does the email after its approval. Posts that were dropped, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
 
 ## Acacia photo permission
 
@@ -91,7 +93,7 @@ This is checked three times:
 | At the start of every cycle, for every Acacia photo post still in Blotato's calendar | The posts are deleted and Hank gets an email |
 
 - Cycles start every 15 minutes. One that is drafting photos can take much longer, and the next check waits for it. Commands answer **NOT DONE** meanwhile: if a post cannot wait, delete it in Blotato's calendar.
-- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
+- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. This also holds after a new preview replaced the post. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
 - If a label goes after a post went out, the email says **ALREADY PUBLISHED**, or **MAY BE PUBLISHED** if Blotato gives no clear answer. This works for a day after the post's time. `remove` names them at any later time. A post and each of its copies are listed separately, with the approved day and the date and time Blotato last showed.
 - The calendar is read every 15 minutes. A copy that is made and published between two checks, or moved forward and published between them, is not noticed.
 - If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and an email names each photo to check.
@@ -280,10 +282,12 @@ An older ledger does not know the posts made after the backup. The Mini notices 
 2. Put the whole `ledger` folder back, photos included.
 3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time. It also reads what was published since, so that nothing goes out a second time.
 4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it: before you answer, leave its slot out on the preview (`drop A2-gbp`). Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
-5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week.
+5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week. If you deleted or corrected an `/approve` line since, check that the latest line on the preview is the one you want.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 
 If you resume without step 3, the Mini compares by itself. It goes on if nothing is unknown, and otherwise emails the list and waits.
+
+A post you keep this way has no saved ID. If you drop it later, the email says **NOT SURE** and you delete it in Blotato.
 
 Until a listed post is deleted, the Mini may not withdraw it if its job loses the label. It also gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
 
@@ -301,7 +305,7 @@ Until a listed post is deleted, the Mini may not withdraw it if its job loses th
 
 **Claude spending.** `maxTokensPerRun` (example 16000) limits one cycle, and `monthlySpendLimitCents` (example 1000, which is $10) limits a UTC month. At the limit, drafting stops; approvals and the permission sweep go on. Prices are in `social/claude.py`, last checked November 27, 2026.
 
-**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, which photo and job each post carries, where each one was last seen in the calendar, and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
+**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, each post's ID in Blotato's calendar, which photo and job it carries, where it was last seen, and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
 
 ### When the Acacia facts change
 

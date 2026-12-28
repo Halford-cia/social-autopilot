@@ -101,7 +101,7 @@ class Repository(Case):
 
     def test_comment_edits_are_marked(self):
         def edited(**edit):
-            node = dict(body="/approve x", createdAt="2026-11-28T12:00:00Z", author={"databaseId": 123}, **edit)
+            node = dict(id="IC_1", body="/approve x", createdAt="2026-11-28T12:00:00Z", author={"databaseId": 123}, **edit)
             return self.read([node], **self.CLEAN)[1][0]["edited"]
 
         self.assertIs(edited(**self.CLEAN), False)

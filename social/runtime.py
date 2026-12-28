@@ -19,7 +19,7 @@ from .media import media_picker, photo_ref, recheck_company, recheck_repo
 from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
 from .sweep import OPEN, end_hold, listed, observe, strangers, sweep, take_back, waiting
-from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, left_out, schedule
+from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, left_out, named_code, schedule
 from .writing import write_week
 
 LEDGER = {
@@ -27,6 +27,8 @@ LEDGER = {
     "previews": [],  # one per issue: week, brands, code, exact body, state, the photo under each post number
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
     "uploads": {},  # brand/date/approved photo: its Blotato address
+    "ties": {},  # Blotato address: the photo and job behind it, and its slot. Nothing ever removes one
+    "made": {"before": [], "posts": {}},  # just sent, calendar ID not known yet: the IDs before, and the words sent
     "calendar": {},  # Blotato's schedule ID: feed and last seen time of every post with one of our photos
     "compare": False,  # the ledger may be a restored backup: nothing is posted until the calendar was compared
     "removed": [],  # photos Hank took out for good
@@ -347,24 +349,24 @@ class Cycle:
         """Every cycle, for every photo still in the calendar. Returns (lines, finished)."""
         data, today, keys = self.store.data, self.today.isoformat(), []
 
-        def permitted(row):
+        def permitted(tie):
             if not self.label:
                 return "retry"
             if not keys:
                 keys.append(secret("COMPANYCAM_API_KEY"))
-            source = dict(kind="companycam", id=row["photo"].split("/")[1], project_id=row["project"],
-                          version=row.get("version"))
+            source = dict(kind="companycam", id=tie["photo"].split("/")[1], project_id=tie["project"],
+                          version=tie["version"])
             try:
                 return recheck_company(source, keys[0], permission_tag=self.label)
             except Exception:  # noqa: BLE001 - one unusable answer never stops the check of the other photos
                 return "retry"
 
-        before = json.dumps([data["posts"], data["calendar"]])
+        before = json.dumps([data["posts"], data["calendar"], data["made"]])
         try:
             lines, finished = sweep(self.store, self.api, self.clock(), permitted)
         except BaseException:
             # Nothing may count as told while the email that tells it does not exist.
-            data["posts"], data["calendar"] = json.loads(before)
+            data["posts"], data["calendar"], data["made"] = json.loads(before)
             raise
         mailed, unchecked = data["mailed"], [line for line in lines if line.startswith("NOT CHECKED")]
         news = [line for line in lines if line not in unchecked]
@@ -473,19 +475,32 @@ class Cycle:
 
     def read_comments(self, preview, batches, comments):
         """Whether the latest line approves now. It is read again in every cycle, so nothing is final while
-        posts wait. What any line leaves out stays out, also if another line replaces it."""
-        owner = self.cfg["approverId"]
-        dropped = {tuple(d) for d in preview.get("dropped", [])} | left_out(comments, owner, batches)
+        posts wait. What any line leaves out stays out, also if another line replaces it.
+
+        The code comes first: a line for another week does nothing here. The newest line that was ever read is
+        remembered. If it disappears, only a line newer than that one counts, and never an older one."""
+        owner, code, lines = self.cfg["approverId"], preview["code"], []
+        weeks = {p["code"]: p for p in self.store.data["previews"] if p["week"] != preview["week"]}
+        for line in approve_lines(comments, owner):
+            if other := weeks.get(named_code(line)):
+                self.wrong_week(preview, line, other)
+            else:
+                lines.append(line)
+        read = preview.setdefault("read", [])
+        read += [line["id"] for line in lines if line["id"] not in read]
+        dropped = {tuple(d) for d in preview.get("dropped", [])} | left_out(lines, owner, code, batches)
         preview["dropped"] = sorted(map(list, dropped))
         self.store.save()
         self.take_back(preview, batches, dropped)
         try:
-            approved = approval(comments, owner, preview["code"], batches) is not None
-            if not approved and preview["state"] == "approved":
-                raise BadApproval("the comment is gone")
+            if read and (not lines or lines[-1]["id"] != read[-1]):
+                if preview["state"] == "done" or preview["state"] == "open" and not lines:
+                    return False  # nothing waits, or nothing was approved
+                raise BadApproval("the comment is gone, and an older one does not take its place")
+            approved = approval(lines, owner, code, batches) is not None
         except BadApproval as exc:
-            line = (approve_lines(comments, owner) or [{}])[-1]
-            seen = hashlib.sha256(f"{line.get('body')}/{line.get('edited')}/{line.get('createdAt')}".encode()).hexdigest()
+            line = (lines or [{}])[-1]
+            seen = hashlib.sha256(f"{line.get('body')}/{line.get('edited')}/{read[-1]}".encode()).hexdigest()
             self.tell(
                 f"Social · your approval for {preview['week']} was not used",
                 f"Nothing more is scheduled from it: {exc}. Comment again on the preview with a new line.",
@@ -497,18 +512,28 @@ class Cycle:
             self.store.save()
         return approved
 
+    def wrong_week(self, preview, line, other):
+        where = f": {self.issues.link(other['issue'])}" if "issue" in other else "."
+        self.tell(
+            f"Social · your comment on the week of {preview['week']} did nothing",
+            f"Its code belongs to the preview for the week of {other['week']}. Nothing was approved, left out or deleted, "
+            f"in either week. If you meant that week, comment the line on its own preview{where}",
+            once=f"{preview['code']}/{line['id']}/wrong week",
+        )
+
     def take_back(self, preview, batches, dropped):
         """Posts Hank left out after they were sent come out of Blotato's calendar again."""
         keys = [f"{b['brand']}/{day['time'][:10]}/{p}" for b in batches for day in b["days"] for p in day["platforms"]
                 if (day["id"], p) in dropped]
         keys = [key for key in keys if self.store.data["posts"].get(key, {}).get("status") in OPEN]
         if keys:
-            lines = take_back(self.store, self.api, self.clock(), keys)
-            self.tell(
-                f"Social · posts you left out of {preview['week']}",
-                "They were already in Blotato when your comment was read:\n\n" + "\n".join(lines),
-                once="/".join([preview["code"], *lines]),
-            )
+            lines, mailed = take_back(self.store, self.api, keys), self.store.data["mailed"]
+            if news := [line for line in lines if f"{preview['code']}/{line}" not in mailed]:
+                mailed.update({f"{preview['code']}/{line}": True for line in news})  # saved together with the email
+                self.tell(
+                    f"Social · posts you left out of {preview['week']}",
+                    "They were already in Blotato, or may have been, when your comment was read:\n\n" + "\n".join(news),
+                )
             self.store.save()
 
     def earlier(self, week, own=()):
@@ -563,7 +588,7 @@ class Cycle:
         )
 
     def look(self):
-        """See the new posts in the calendar at once, before anyone can move or copy them there."""
+        """Save the new posts' calendar IDs at once, before anyone can move or copy them there."""
         observe(self.store.data, waiting(self.api), self.clock())
         self.store.save()
 
@@ -575,6 +600,9 @@ class Cycle:
             return False
         dropped = {tuple(d) for d in preview["dropped"]}
         check(batch["brand"], self.cfg, captions(batch), live=True)
+        made = self.store.data["made"]
+        if not made["posts"]:  # what is in the calendar now cannot be a post that is made next
+            made["before"] = sorted(w.id for w in waiting(self.api))
         return schedule(
             batch,
             dropped,

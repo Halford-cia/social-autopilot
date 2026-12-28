@@ -106,6 +106,7 @@ class Issues:
             for c in block["nodes"]:
                 comments.append(
                     {
+                        "id": c["id"],
                         "user": {"id": (c.get("author") or {}).get("databaseId")},
                         "body": c.get("body") or "",
                         "createdAt": c.get("createdAt"),
@@ -129,6 +130,6 @@ READ = (
     "{issue(number:$number){body state lastEditedAt includesCreatedEdit editor{login} author{" + ACTOR + "}"
     " timelineItems(first:1,itemTypes:[CLOSED_EVENT]){nodes{__typename}}"
     " comments(first:100,after:$after)"
-    "{pageInfo{hasNextPage endCursor} nodes{body createdAt lastEditedAt includesCreatedEdit"
+    "{pageInfo{hasNextPage endCursor} nodes{id body createdAt lastEditedAt includesCreatedEdit"
     " editor{login} author{" + ACTOR + "}}}}}}"
 )

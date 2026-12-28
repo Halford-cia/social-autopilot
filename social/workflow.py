@@ -26,6 +26,12 @@ def approve_lines(comments, owner):
     ]
 
 
+def named_code(line):
+    """The preview code an /approve line carries, or None. It is looked at before anything else in the line."""
+    found = re.match(r"/approve\s+([0-9a-f]+)\b", line["body"].strip(), re.I)
+    return found and found[1].lower()
+
+
 def approval(comments, owner, token, batches):
     """The (post id, platform) pairs Hank left out, or None without an approval.
 
@@ -36,10 +42,12 @@ def approval(comments, owner, token, batches):
     mine = approve_lines(comments, owner)
     if not mine:
         return None
+    if named_code(mine[-1]) != token:
+        raise BadApproval("its code is not the one of this preview, so nothing in it was used")
     if mine[-1].get("edited") is not False:
         raise BadApproval("the comment was edited; post a new one instead")
     match = re.fullmatch(r"/approve\s+([0-9a-f]+)(?:\s+drop\b(.*))?", mine[-1]["body"].strip(), re.I | re.S)
-    if not match or match[1].lower() != token:
+    if not match:
         raise BadApproval("the line does not match the one in the preview")
     if match[2] is None:
         return set()
@@ -57,10 +65,13 @@ def approval(comments, owner, token, batches):
     return dropped
 
 
-def left_out(comments, owner, batches):
-    """Every post Hank named after "drop" in any /approve line: older, edited and unreadable lines count too."""
+def left_out(comments, owner, token, batches):
+    """Every post Hank named after "drop" in any /approve line with this preview's code: older, edited and
+    unreadable lines count too. A line with another code, or without one, never counts."""
     posts, found = {day["id"]: day["platforms"] for batch in batches for day in batch["days"]}, set()
     for line in approve_lines(comments, owner):
+        if named_code(line) != token:
+            continue
         _, _, named = line["body"].lower().partition("drop")
         for post, dash, code in re.findall(r"\b([ae]\d+)\b(-?)(\w*)", named):
             feeds = posts.get(post.upper(), [])
@@ -153,7 +164,10 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             # Hank edits or moves them in Blotato.
             pixels = upload_key(brand, day)
             if pixels not in uploads:
-                uploads[pixels] = api.upload(photo(day["photo"]["sha"]))
+                media = api.upload(photo(day["photo"]["sha"]))
+                uploads[pixels] = media
+                # Never thrown away: a copy of the post can wait in the calendar long after its slot is reopened.
+                store.data["ties"][media] = dict(origin(source, media), slot=slot, due=day["time"])
                 store.save()
             media = uploads[pixels]
             about = origin(source, media)
@@ -162,9 +176,11 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 settle(key, day, "missed")
                 continue
             about["to"] = place(batch["destinations"][platform])
+            body = post_body(batch, day, platform, media)
+            store.data["made"]["posts"][key] = body["post"]["content"]["text"]  # its calendar ID is looked up next
             settle(key, day, "uncertain", **about)
             try:
-                result = api.post("/posts", post_body(batch, day, platform, media))
+                result = api.post("/posts", body)
             except RemoteError as exc:
                 if exc.status == 429:  # a documented refusal: nothing was created
                     del posts[key]

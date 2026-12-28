@@ -209,7 +209,7 @@ class Repo:
 
     def __init__(self):
         self.titles, self.bodies, self.comments, self.files = {}, {}, {}, {}
-        self.closed = set()
+        self.closed, self.written = set(), 0
 
     def ensure(self, title, body):
         if title not in self.titles:
@@ -286,8 +286,9 @@ class Mini(Case):
         return ok
 
     def comment(self, body, *, user=HANK, edited=False, issue=1):
+        self.repo.written += 1
         self.repo.comments.setdefault(issue, []).append(
-            {"user": {"id": user}, "body": body, "createdAt": self.now.isoformat(), "edited": edited}
+            {"id": f"comment-{self.repo.written}", "user": {"id": user}, "body": body, "createdAt": self.now.isoformat(), "edited": edited}
         )
 
     def code(self, index=0):

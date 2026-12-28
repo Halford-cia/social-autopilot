@@ -57,6 +57,29 @@ def clock_time(stamp):
     return f"{datetime.fromisoformat(stamp).astimezone(CT):%a %b %d, %I:%M %p} CT"
 
 
+def claim(data, calendar, now):
+    """Save Blotato's own ID of each post the Mini just made: from then on a post is known by that alone.
+
+    Blotato does not return the ID, so it is read from the calendar: the one entry that was not there before
+    the Mini began to send, and that is exactly what it sent. If a second new entry on that feed has the same
+    words or photo, or the post was changed already, the ID is not sure and none is saved. A post Blotato did
+    not confirm gets one look only: later, Hank may have made it by hand.
+    """
+    made = data["made"]
+    fresh = [w for w in calendar if w.id not in made["before"]]
+    for key, text in list(made["posts"].items()):
+        row, words = data["posts"].get(key, {}), text.split()
+        media = {row["media"]} if row.get("media") else set()
+        like = [w for w in fresh if w.platform == key.split("/")[2] and (w.text.split() == words or media & w.urls)]
+        sure = row.get("status") in OPEN and len(like) == 1 and (
+            like[0].text.split() == words and like[0].urls == media and like[0].place == row["to"]
+            and same_time(like[0].time, row["due"]))
+        if sure:
+            row["schedule"] = like[0].id
+        if sure or row.get("status") not in OPEN or not row.get("id") or past(row["due"], now):
+            del made["posts"][key]
+
+
 def observe(data, calendar, now):
     """Keep data["calendar"]: every calendar entry with one of our photos, under Blotato's own ID.
 
@@ -64,7 +87,10 @@ def observe(data, calendar, now):
     "own" is the photo address of the post the Mini made, whatever photo is added to it; copies have none. "gone" is set when an entry leaves the
     calendar: "out" if its time had come, so it is probably public, and "early" if it was deleted before.
     """
-    dues = {row["media"]: row["due"] for row in data["posts"].values() if row.get("media")}
+    claim(data, calendar, now)
+    dues = {media: tie["due"] for media, tie in data["ties"].items()}
+    ids = {row["schedule"]: (row["media"], key.split("/")[2]) for key, row in data["posts"].items()
+           if row.get("schedule") and row.get("media")}
     known, listed, moved = data["calendar"], {w.id for w in calendar}, set()
     ours = [(w, sorted(w.urls & dues.keys())) for w in calendar if w.urls & dues.keys()]
     here = {w.id for w, _ in ours}
@@ -74,11 +100,12 @@ def observe(data, calendar, now):
             if entry["gone"] == "early" and entry["own"]:
                 moved.add((entry["own"], entry["platform"]))
     owned = {(e["own"], e["platform"]) for e in known.values() if e["own"] and e.get("gone") != "early"}
+    owned |= {ids[i] for i in here & ids.keys()}
     for w, media in ours:
         when, feed = w.time or dues[media[0]], (media[0], w.platform)
-        own = known[w.id]["own"] if w.id in known else None
+        own = ids[w.id][0] if w.id in ids else known[w.id]["own"] if w.id in known else None
         # New in this look: the Mini's own post, perhaps moved under a new ID. Otherwise a copy.
-        if w.id not in known and len(media) == 1 and feed not in owned and (
+        if not own and w.id not in known and len(media) == 1 and feed not in owned and (
                 feed in moved or same_time(when, dues[media[0]])):
             own = media[0]
             owned.add(feed)
@@ -88,31 +115,27 @@ def observe(data, calendar, now):
 def sweep(store, api, now, permitted, again=()):
     """Delete withdrawn posts. Returns (lines for Hank, finished).
 
-    permitted(row) asks about the photo of a ledger row: "ok", "held" (withdrawn, moved, changed or not
+    permitted(tie) asks about the photo behind an address: "ok", "held" (withdrawn, moved, changed or not
     found) or "retry" (CompanyCam gave no answer: nothing is deleted on a guess, the photo is named, and the
     next cycle asks again). Photos Hank removed himself need no answer from CompanyCam.
 
     Blotato returns no schedule ID when a post is created, so a post is found by its photo. That
     address belongs to one post number of ours, so a post Hank moved, reworded or copied is still
-    found, on any feed. Stay Eden posts carry no CompanyCam job and are looked at only when Hank removed
-    the photo. A post that went out within the last day is still looked at, so that Hank hears about it.
+    found, on any feed. data["ties"] says which photo it is, also after a new preview reopened the slot.
+    Stay Eden posts carry no CompanyCam job and are looked at only when Hank removed the photo. A post that went out within the last day is still looked at, so that Hank hears about it.
     again: photos whose published posts are all named, also those Hank was told about before.
     """
     data, removed = store.data, set(store.data["removed"])
-    posts = data["posts"]
+    posts, ties = data["posts"], data["ties"]
     calendar = waiting(api)
     observe(data, calendar, now)
-    groups = {}
+    groups = {media: {} for media in sorted(ties, key=lambda m: ties[m]["slot"])}
     for key, row in sorted(posts.items()):
         if row.get("media"):
-            groups.setdefault(row["media"], {})[key] = row
-
-    def about(rows):
-        row = next(iter(rows.values()))
-        return row["photo"], row.get("project")
+            groups[row["media"]][key] = row
 
     def unsettled(media, rows):
-        photo, project = about(rows)
+        photo, project = ties[media]["photo"], ties[media]["project"]
 
         def recent(stamp):
             return photo in removed or not past(stamp, now - DAY)
@@ -125,10 +148,9 @@ def sweep(store, api, now, permitted, again=()):
         )
 
     groups = {media: rows for media, rows in groups.items() if unsettled(media, rows)}
-    verdicts = {media: "held" if about(rows)[0] in removed else permitted(next(iter(rows.values())))
-                for media, rows in groups.items()}
-    lines = [f"NOT CHECKED: {next(iter(rows)).split('/')[1]} · {name(*about(rows))}"
-             for media, rows in groups.items() if verdicts[media] == "retry"]
+    verdicts = {media: "held" if ties[media]["photo"] in removed else permitted(ties[media]) for media in groups}
+    lines = [f"NOT CHECKED: {ties[media]['slot'].split('/')[1]} · {name(ties[media]['photo'], ties[media]['project'])}"
+             for media in groups if verdicts[media] == "retry"]
     finished = not lines
     withdrawn = {media: rows for media, rows in groups.items() if verdicts[media] == "held"}
 
@@ -148,20 +170,20 @@ def sweep(store, api, now, permitted, again=()):
             failed.add(item.id)  # the second look below decides, not this answer
     left = {w.id for w in (waiting(api) if doomed else []) if w.urls & withdrawn.keys()}
 
-    def title(key, platform=None, when=None, copy=False):
-        row = posts[key]
-        when = when or row["due"]
-        source = f"CompanyCam job {row['project']}" if row.get("project") else "Stay Eden"
-        note = clock_time(when) if same_time(when, row["due"]) else f"moved to {clock_time(when)}"
-        return (f"{key.split('/')[1]} · {platform or key.split('/')[2]} · {source} · "
+    def title(media, platform, when=None, copy=False):
+        tie = ties[media]
+        when = when or tie["due"]
+        source = f"CompanyCam job {tie['project']}" if tie["project"] else "Stay Eden"
+        note = clock_time(when) if same_time(when, tie["due"]) else f"moved to {clock_time(when)}"
+        return (f"{tie['slot'].split('/')[1]} · {platform} · {source} · "
                 + (f"a copy set for {clock_time(when)}" if copy else note))
 
     # Each calendar entry by itself: the Mini's own post and every copy.
     for i, entry in sorted(touched.items(), key=lambda item: (item[1]["media"], item[1]["platform"] or "", item[1]["time"])):
         gone = [media for media in entry["media"] if media in withdrawn]
-        key, repeat = mine[i], any(about(withdrawn[media])[0] in again for media in gone)
+        key, repeat = mine[i], any(ties[media]["photo"] in again for media in gone)
         row = posts[key] if key else {}
-        label = title(key or next(iter(withdrawn[gone[0]])), entry["platform"], entry["time"], copy=not key)
+        label = title(entry["own"] if key else gone[0], entry["platform"], entry["time"], copy=not key)
         if key and entry["own"] not in withdrawn:
             label += " · it also carried a withdrawn photo"
         if "gone" not in entry:
@@ -200,7 +222,7 @@ def sweep(store, api, now, permitted, again=()):
                 continue
             if answer == "published":
                 if row["status"] != "published" or row["photo"] in again:
-                    lines.append(f"ALREADY PUBLISHED, remove it on the platform: {title(key)}")
+                    lines.append(f"ALREADY PUBLISHED, remove it on the platform: {title(media, platform)}")
                 row["status"] = "published"
                 continue
             if row["status"] not in OPEN:
@@ -213,15 +235,15 @@ def sweep(store, api, now, permitted, again=()):
                 continue
             lost = answer in ("scheduled", "unknown")
             if answer != "failed" and past(row["due"], now) and (lost or not entry):
-                lines.append(f"MAY BE PUBLISHED, look for it on the platform: {title(key)}")
+                lines.append(f"MAY BE PUBLISHED, look for it on the platform: {title(media, platform)}")
                 if past(row["due"], now - DAY):
                     row["status"] = "withdrawn"
             elif lost:
                 finished = False
-                lines.append(f"NOT FOUND, check Blotato's calendar for this post: {title(key)}")
+                lines.append(f"NOT FOUND, check Blotato's calendar for this post: {title(media, platform)}")
             else:
                 row["status"] = "withdrawn"
-                lines.append(f"No longer in Blotato's calendar: {title(key)}")
+                lines.append(f"No longer in Blotato's calendar: {title(media, platform)}")
     if finished and left:
         finished = False
         lines.append("NOT DELETED: a copy of a withdrawn photo is still in Blotato's calendar. Delete it there now.")
@@ -229,39 +251,54 @@ def sweep(store, api, now, permitted, again=()):
 
 
 def match(w, platform, row):
-    """How well a waiting post fits a ledger row: 0 is not at all. The same account, and its photo or its time."""
+    """How well a waiting post fits a ledger row: 0 is not at all. Its own ID, or the same account and its photo
+    or time. This only says what the ledger accounts for. Nothing is ever deleted because of it."""
+    if w.id == row.get("schedule"):
+        return 4
     if w.platform != platform or w.place not in (None, row.get("to")):
         return 0
     return 2 * (row.get("media") in w.urls) + same_time(w.time, row["due"])
 
 
-def take_back(store, api, now, keys):
-    """Delete posts Hank left out only after they were sent, and their copies on that feed. Returns lines for him."""
+def take_back(store, api, keys):
+    """Delete posts Hank left out only after they were sent. Returns lines for him.
+
+    Only the post with the saved ID is deleted, wherever it was moved. Its time, feed, words or photo never
+    decide: without that ID in the calendar nothing is deleted, the slot stays taken, and Hank is asked to look.
+    """
     rows = {key: store.data["posts"][key] for key in keys}
-
-    def ids(key):
-        row, platform = rows[key], key.split("/")[2]
-        # A post with a photo is known by it. One without is known only by its account and time.
-        return {w.id for w in calendar if match(w, platform, row) >= (2 if row.get("media") else 1)}
-
-    calendar = waiting(api)
-    before = {key: ids(key) for key in keys}
-    for i in sorted(set().union(*before.values())):
+    before = {w.id: w for w in waiting(api)}
+    doomed, failed = {key: before[row["schedule"]] for key, row in rows.items() if row.get("schedule") in before}, set()
+    for post in doomed.values():
         try:
-            api.delete("/schedules/" + quote(i, safe=""))
+            api.delete("/schedules/" + quote(post.id, safe=""))
         except RemoteError:
-            pass  # the second look below decides, not this answer
-    calendar, lines = waiting(api), []
+            failed.add(post.id)  # the second look below decides, not this answer
+    left, lines = {w.id: w for w in waiting(api)} if doomed else before, []
     for key, row in rows.items():
-        label = f"{key.split('/')[1]} · {LABELS[key.split('/')[2]]} · approved for {clock_time(row['due'])}"
-        if ids(key):
+        post, platform = doomed.get(key), key.split("/")[2]
+        label = f"{key.split('/')[1]} · {LABELS[platform]} · approved for {clock_time(row['due'])}"
+        if post and post.time and not same_time(post.time, row["due"]):
+            label += f", moved to {clock_time(post.time)}"
+        if post and post.id in left:
             lines.append(f"NOT DELETED, delete it in Blotato's calendar now: {label}")
-        elif before[key]:
+        elif post and post.id not in failed:
             lines.append(f"Deleted: {label}")
             row["status"] = "dropped"
+        elif (answer := outcome(api, row)) == "published":
+            lines.append(f"ALREADY PUBLISHED, remove it on the platform: {label}")
+            row["status"] = "published"
+        elif answer == "failed":
+            lines.append(f"Blotato could not publish it, so there is nothing to delete: {label}")
+            row["status"] = "dropped"
         else:
-            lines.append(f"NOT FOUND in Blotato's calendar. If you did not delete it, look for it on the platform: {label}")
-            row["status"] = "published" if past(row["due"], now) else "dropped"
+            lines.append("NOT SURE, so nothing was deleted. Look for this post in Blotato's calendar and on the platform, "
+                         f"and delete it there yourself. Its slot stays taken: {label}")
+            row["status"] = "uncertain"
+        lines += [f"STILL WAITING, another post with the same photo. Delete it in Blotato's calendar if you do not want "
+                  f"it: {LABELS[platform]} · {clock_time(w.time) if w.time else 'no time'}"
+                  for w in left.values() if w is not post and w.id != row.get("schedule")
+                  and w.platform == platform and row.get("media") in w.urls]
     return lines
 
 
@@ -399,7 +436,7 @@ def describe(data, photos, now):
         job = next((p["project"] for p in shown if p.get("photo") == photo), None)
         lines.append(f"Photo: {name(photo, job)}")
         rows = {key: row for key, row in data["posts"].items() if row.get("photo") == photo and row.get("media")}
-        media = {row["media"] for row in rows.values()}
+        media = {address for address, tie in data["ties"].items() if tie["photo"] == photo}
         posts = [e for e in data["calendar"].values() if media & set(e["media"]) and e.get("gone") != "early"]
         times = [(e["time"], e["platform"], "gone" in e) for e in posts]
         times += [
