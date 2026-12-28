@@ -40,12 +40,16 @@ def request(method, url, headers=None, data=None, *, raw=False):
 
 def secret(name):
     """Keychain only. A key left in a shell could belong to another account."""
-    result = subprocess.run(
-        ["/usr/bin/security", "find-generic-password", "-s", "social-autopilot/" + name, "-w"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", "social-autopilot/" + name, "-w"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,  # macOS may be asking a person for access, and the ledger must not wait for that
+        )
+    except subprocess.TimeoutExpired:
+        raise MissingKey(name + " could not be read: Keychain is waiting for an answer on the Mini's screen") from None
     if result.returncode or not result.stdout.strip():
         raise MissingKey(name + " is not in Keychain")
     return result.stdout.strip()

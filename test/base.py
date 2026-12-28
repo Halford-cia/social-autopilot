@@ -50,7 +50,8 @@ class Case(unittest.TestCase):
         previous = signal.signal(signal.SIGALRM, late)
         signal.alarm(self.LIMIT)
         try:
-            return super().run(result)
+            with tempfile.TemporaryDirectory() as caches, patch("social.runtime.MARK", Path(caches) / "last-save"):
+                return super().run(result)
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
@@ -59,10 +60,11 @@ class Case(unittest.TestCase):
 def config():
     cfg = load_example()
     cfg.update(approverId=HANK, operationsRepo="owner/ops", notificationEmail="operator@example.invalid")
+    cfg["brands"]["acacia"]["photoPermissionTag"] = "Photo OK"
     for brand, block in cfg["brands"].items():
         for platform, dest in block["targets"].items():
             for field in dest:
-                dest[field] = f"{brand}-{platform}-{field}"
+                dest[field] = f"{brand} {platform}" if field == "name" else f"{brand}-{platform}-{field}"
     return cfg
 
 
@@ -128,7 +130,7 @@ class Web:
             return {"items": [
                 dict(id=t.get("pageId") or t.get("locationId"), accountId=t["accountId"], name=self.names[b][p])
                 for (b, p), t in targets.items()
-                if len(t) > 1 and p in self.names[b] and path.split("/")[4] == t["accountId"]
+                if p != "instagram" and p in self.names[b] and path.split("/")[4] == t["accountId"]
             ]}
         if (method, path) == ("POST", "/media/uploads"):
             n = sum(c[2] == "/v2/media/uploads" for c in self.calls)
@@ -243,20 +245,20 @@ class Mini(Case):
         }.items():
             self.enterContext(patch(name, side_effect=value))
         self.facts = self.enterContext(patch("social.runtime.check"))
-        self.confirm()
+        self.fresh()
 
     def save(self):
         (self.root / "state.json").write_text(json.dumps(self.data))
 
-    def confirm(self, keep=False):
-        """Hank has confirmed the accounts Blotato reports now. Without keep, the ledger starts over."""
-        self.data = self.data if keep else {}
-        self.data["accounts"] = {
-            b: {p: dict(t, name=("@" if p == "instagram" else "") + self.web.names[b][p])
-                for p, t in block["targets"].items()}
-            for b, block in self.cfg["brands"].items()
-        }
+    def fresh(self):
+        self.data = {}
         self.save()
+
+    def confirm(self):
+        """Hank writes the names the profiles show now into config.json."""
+        for brand, block in self.cfg["brands"].items():
+            for platform, target in block["targets"].items():
+                target["name"] = self.web.names[brand][platform]
 
     screened = 0
 

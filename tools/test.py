@@ -1,4 +1,4 @@
-"""Run every test offline, one process per test class, three at a time. Exit 1 if any class fails.
+"""Run every test offline, one process per test class, three at a time. Exit 1 if any class fails or skips a test.
 
 .venv/bin/python tools/test.py [text in the class name]
 """
@@ -16,13 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 def run(name):
     start = time.monotonic()
     done = subprocess.run(
-        [sys.executable, "-m", "unittest", name], cwd=ROOT / "test", env=ENV, capture_output=True, text=True
+        [sys.executable, "-m", "unittest", "-v", name], cwd=ROOT / "test", env=ENV, capture_output=True, text=True
     )
     count = re.search(r"^Ran (\d+) tests?", done.stderr, re.M)
-    passed = done.returncode == 0 and count and int(count[1])
-    print(f"{'ok  ' if passed else 'FAIL'} {name} · {count[1] if count else 0} tests · {time.monotonic() - start:.0f} s",
-          "" if passed else "\n" + done.stderr, flush=True)
-    return int(count[1]) if passed else None
+    ran = int(count[1]) if count else 0
+    skipped = re.findall(r"\.\.\. skipped (.*)$", done.stderr, re.M)
+    passed = done.returncode == 0 and ran
+    verdict = "FAIL" if not passed else "SKIP" if skipped else "ok  "
+    print(f"{verdict} {name} · {ran - len(skipped)} of {ran} tests ran · {time.monotonic() - start:.0f} s",
+          "\n" + done.stderr if not passed else " · ".join(skipped), flush=True)
+    return (ran - len(skipped), len(skipped)) if passed else None
 
 
 if __name__ == "__main__":
@@ -38,5 +41,8 @@ if __name__ == "__main__":
     wanted = [n for n in names if not sys.argv[1:] or sys.argv[1] in n]
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(run, wanted))
-    print(f"{sum(r or 0 for r in results)} tests passed in {len(wanted)} classes, {results.count(None)} classes failed")
-    sys.exit(None in results or not wanted)
+    passed, skipped = (sum(r[n] for r in results if r) for n in (0, 1))
+    print(f"{passed} tests passed, {skipped} NOT RUN, {results.count(None)} of {len(wanted)} classes failed")
+    if skipped:
+        print("Not finished: something the skipped tests need is missing. The lines marked SKIP say what.")
+    sys.exit(bool(None in results or skipped or not wanted))

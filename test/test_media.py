@@ -95,7 +95,7 @@ class CompanyCam(Case):
 
     def test_only_exact_tags_on_a_permitted_job_are_offered(self):
         def offered(*args):
-            return [source["id"] for _, source in company_photos("k", self.fetcher(*args))]
+            return [source["id"] for _, source in company_photos("k", self.fetcher(*args), permission_tag="Photo OK")]
 
         self.assertEqual(offered(self.photo(), self.BOTH), ["7"])
         self.assertEqual(offered(self.photo(), self.BOTH[:1]), [])
@@ -106,16 +106,19 @@ class CompanyCam(Case):
         self.assertEqual(list(company_photos("k", self.fetcher(self.photo(), self.BOTH, [{}]), permission_tag=" ")), [])
 
     def test_recheck_holds_untagged_internal_or_changed_photos(self):
-        self.assertEqual(recheck_company(self.SOURCE, "k", self.fetcher(self.photo(), self.BOTH)), "ok")
+        def recheck(fetch):
+            return recheck_company(self.SOURCE, "k", fetch, permission_tag="Photo OK")
+
+        self.assertEqual(recheck(self.fetcher(self.photo(), self.BOTH)), "ok")
         for photo, tags, labels in [
             (self.photo(), self.BOTH[:1], [{"value": "photo ok"}]),
             (self.photo(internal=True), self.BOTH, [{"value": "photo ok"}]),
             (self.photo(hash="new"), self.BOTH, [{"value": "photo ok"}]),
             (self.photo(), self.BOTH, []),
         ]:
-            self.assertEqual(recheck_company(self.SOURCE, "k", self.fetcher(photo, tags, labels)), "held")
+            self.assertEqual(recheck(self.fetcher(photo, tags, labels)), "held")
         for status, verdict in [(404, "held"), (503, "retry"), (0, "retry")]:
-            self.assertEqual(recheck_company(self.SOURCE, "k", Mock(side_effect=RemoteError(status))), verdict)
+            self.assertEqual(recheck(Mock(side_effect=RemoteError(status))), verdict)
 
 
 class EdenRepository(Case):

@@ -258,7 +258,6 @@ def sanitize(data, brand, inspect=visual_check, faces=None):
 
 
 CC = "https://api.companycam.com/v2"
-DEFAULT_PERMISSION_TAG = "Photo OK"
 
 
 def companycam(key, fetch):
@@ -308,7 +307,7 @@ def project_permission(rows, project_id, permission_tag):
     return "held"
 
 
-def company_photos(key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG):
+def company_photos(key, fetch=request, *, permission_tag):
     _, rows = companycam(key, fetch)
     tags = {tag_value(t): t["id"] for t in rows("/tags")}
     if not {"after", "drone"} <= tags.keys():
@@ -332,7 +331,7 @@ def company_photos(key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG)
             yield url, source
 
 
-def recheck_company(source, key, fetch=request, *, permission_tag=DEFAULT_PERMISSION_TAG):
+def recheck_company(source, key, fetch=request, *, permission_tag):
     """After approval and before the upload, verify the photo and fresh permission on the same job.
 
     "held" means withdrawn or changed (a replacement needs a new preview). "retry" means
@@ -372,8 +371,7 @@ def media_picker(brand, config, company_key=None, removed=()):
     Nothing is uploaded here. removed: photos Hank took out, which are never picked again."""
     photos = None
     if brand == "acacia":
-        tag = config["brands"]["acacia"].get("photoPermissionTag", DEFAULT_PERMISSION_TAG)
-        photos = company_photos(company_key, permission_tag=tag)
+        photos = company_photos(company_key, permission_tag=config["brands"]["acacia"]["photoPermissionTag"])
     if brand == "eden":
         # Select from current upstream main, never a stale local ref; a failed fetch raises.
         refresh_repo(config["edenRepo"])

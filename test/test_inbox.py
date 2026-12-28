@@ -66,7 +66,6 @@ class Inbox(Mini):
     def test_pages_sharing_a_login_stay_with_their_brand(self):
         acacia = self.cfg["brands"]["acacia"]["targets"]["facebook"]
         acacia["accountId"] = FB  # one login administers both Pages
-        self.confirm(keep=True)
         self.later(minutes=1)
         self.web.listed = [
             dict(id="p", platform="facebook", account={"id": FB, "subaccount": {"id": acacia["pageId"]}}, state={})

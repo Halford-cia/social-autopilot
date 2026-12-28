@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 from .api import RemoteError
 from .media import photo_ref
-from .planner import CODES, CT, caption, verify_copy
+from .planner import CODES, CT, caption, place, verify_copy
 
 # A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
 LEAD = timedelta(minutes=5)
@@ -139,6 +139,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             if due - clock() < LEAD:  # the upload or an earlier post took too long
                 settle(key, day, "missed")
                 continue
+            origin["to"] = place(batch["destinations"][platform])
             settle(key, day, "uncertain", **origin)
             try:
                 result = api.post("/posts", post_body(batch, day, platform, media))

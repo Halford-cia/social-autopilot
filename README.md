@@ -21,11 +21,12 @@ Run these on the Mini, in `~/social/social-autopilot`. Each starts with `.venv/b
 | `remove 12345` | Takes out every photo the Mini knows from CompanyCam job 12345: shows the posts, asks once, deletes them from Blotato's calendar, confirms it, and never uses the photos again |
 | `remove 1a2b3c4d5e6f A4` | The same for one photo: the one at A4 in the preview with that code |
 | `new-preview` | Replaces a week's preview with a new one under a new code |
-| `sweep` | Checks every waiting Acacia photo's permission once, now, and lists waiting posts the Mini does not know |
-| `confirm-accounts` | Confirms which accounts belong to which brand |
+| `sweep` | Checks every waiting Acacia photo's permission once, now |
+| `compare` | After [restoring a backup](#restore-the-ledger-from-a-backup): lists waiting posts the ledger does not know |
+| `check-accounts` | Checks the account IDs and names in `config.json` against Blotato. It changes nothing |
 | `accounts` | Lists the account IDs in Blotato |
 
-If a command says **NOT DONE**, **NOT CONFIRMED** or **NOT FINISHED**, it did not work completely. The same message says what to do.
+If a command says **NOT DONE**, **NOT CONFIRMED**, **NOT FINISHED** or **ON HOLD**, it did not work completely. The same message says what to do.
 
 ## Approve a week
 
@@ -62,7 +63,7 @@ Posts already in Blotato, marked **UNKNOWN** or taken out for permission stay as
 
 ## Acacia photo permission
 
-When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as a **project label**. The PM's `after` and `drone` tags stay on the photo itself, and any third photo tag rules the photo out. To use another label, set `brands.acacia.photoPermissionTag`.
+When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as a **project label**. The PM's `after` and `drone` tags stay on the photo itself, and any third photo tag rules the photo out. The label's name is the setting `brands.acacia.photoPermissionTag`. If the office uses another one, change it there. ⚠️ Every waiting Acacia photo post whose job does not carry the new label is then deleted, so label the jobs first.
 
 **If a customer changes their mind:**
 
@@ -74,7 +75,7 @@ To take out one photo, use the code of the preview it was in, and its number the
 
 `remove` blocks the photos the Mini has already used or drafted, not the whole job. Only removing the label keeps the job's other photos out.
 
-Taking posts down needs only the ledger and the Blotato and CompanyCam keys. If something in `config.json` is wrong, drafting and scheduling stop with an email, and the permission check goes on with the label from `config.json`, or the last good one if that is missing.
+Taking posts down needs only the ledger and the Blotato and CompanyCam keys. No setting has a hidden default. If one is missing, blank, misspelled or wrong, drafting and scheduling stop and an email names it. Until it is corrected, the permission check goes on with the last good label, whatever `config.json` says.
 
 The label is checked three times:
 
@@ -85,8 +86,9 @@ The label is checked three times:
 | At the start of every cycle, for every Acacia photo post still in Blotato's calendar | The posts are deleted and Hank gets an email |
 
 - Cycles start every 15 minutes. One that is drafting photos can take much longer, and the next check waits for it. Commands answer **NOT DONE** meanwhile: if a post cannot wait, delete it in Blotato's calendar.
-- Posts are found by their photo, so posts Hank moved, reworded or copied are found too. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
-- If a label goes after a post went out, the email says **ALREADY PUBLISHED**, or **MAY BE PUBLISHED** if Blotato gives no clear answer. This works for a day after the post's time, and follows posts Hank moved. A post and its copies are reported separately.
+- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
+- If a label goes after a post went out, the email says **ALREADY PUBLISHED**, or **MAY BE PUBLISHED** if Blotato gives no clear answer. This works for a day after the post's time. `remove` names them at any later time. A post and each of its copies are listed separately, with the approved day and the date and time Blotato last showed.
+- The calendar is read every 15 minutes. A copy that is made and published between two checks, or moved forward and published between them, is not noticed.
 - If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and Hank gets an email.
 - If a delete fails, the email says **NOT DELETED**: delete that post in Blotato by hand.
 - The photo file stays in Blotato's storage (its API documents no way to remove it) and in the private approvals repository.
@@ -118,10 +120,12 @@ Needs Python 3.11 or newer (3.13 below), Node 22 or newer, Git and the GitHub CL
 mkdir -p ~/social && cd ~/social
 git clone https://github.com/Halford-cia/social-autopilot.git
 cd social-autopilot
-git switch build/v2-simple      # only until pull request 2 is merged
+git switch build/v2-simple
 python3.13 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
+
+Leave out the `git switch` line once pull request 2 is merged.
 
 The tool also reads two checkouts and one file. They must already be on the Mini. Link each one at the path the settings expect:
 
@@ -140,7 +144,7 @@ git -C ~/social/acacia fetch origin main
 .venv/bin/python tools/test.py
 ```
 
-Every class must say `ok`. The facts test is skipped if the Acacia checkout is not at the default path. If it fails, see [When the Acacia facts change](#when-the-acacia-facts-change).
+Every line must say `ok`, and the last one `0 NOT RUN`. **SKIP** means that something is missing and that part was not checked. For the facts test it is the Acacia checkout: link it at `~/social/acacia` and run the tests again. If the facts test fails, see [When the Acacia facts change](#when-the-acacia-facts-change).
 
 ### 4. Save the three keys
 
@@ -165,9 +169,11 @@ data_dir="$HOME/Library/Application Support/social-autopilot"
 mkdir -p -m 700 "$data_dir"
 cp -n config.example.json "$data_dir/config.json"
 chmod 600 "$data_dir/config.json"
-.venv/bin/python -m social.cli accounts         # the IDs for the config
+.venv/bin/python -m social.cli accounts
 open -e "$data_dir/config.json"
 ```
+
+`accounts` lists the IDs. The last line opens the settings. Every one must be filled in:
 
 | Setting | Value |
 | --- | --- |
@@ -175,18 +181,20 @@ open -e "$data_dir/config.json"
 | `approverId` | Hank's numeric GitHub ID: `gh api users/<Hank's login> --jq .id` |
 | `operationsRepo` | The private approvals repository, `owner/name` |
 | `brief`, `acaciaRepo`, `edenRepo` | The paths from step 3 |
-| `brands.*.targets` | The IDs printed by `accounts` |
+| `brands.*.targets`, the IDs | The IDs printed by `accounts` |
+| `brands.*.targets`, each `name` | The name or handle, read from the brand's own profile **on the phone**, not from the list `accounts` prints |
+| `brands.acacia.photoPermissionTag` | The office's CompanyCam label, normally `Photo OK` |
 | `claude` | Spending limits, see [How it behaves](#how-it-behaves) |
 
-### 6. Confirm the accounts
+### 6. Check the accounts
 
 ```sh
-.venv/bin/python -m social.cli confirm-accounts
+.venv/bin/python -m social.cli check-accounts
 ```
 
-It asks for five names, one at a time. Read each one from the brand's own profile **on the phone**, not from the list in step 5, and type it. The name must match the account behind the ID in `config.json`. A mismatch means the ID is wrong: correct it and run the command again. If two Pages or locations have the same name, it also asks for the ID: read it from that Page's or location's own settings, not from `config.json`.
+It must end with **Every account is right.** A line with **NOT OK** says what is wrong. If the name is what the phone shows, the ID is wrong: correct it. Do not copy the name from Blotato, because then a wrong ID looks right. Capitals, extra spaces and a leading `@` make no difference.
 
-It ends with **Every account is confirmed.** From then on the Mini posts only where both the ID and the name equal what Hank confirmed. If an account is renamed or replaced, posting there stops with an email until this command is run again.
+The Mini makes the same check before it drafts or posts. If an account is renamed or replaced, posting there stops with an email until `config.json` is corrected. If two Pages or locations under one login have the same name, nothing is posted to either: rename one of them.
 
 ### 7. Test the email
 
@@ -237,7 +245,9 @@ launchctl bootstrap "gui/$(id -u)" "$agent_plist"
 launchctl print "gui/$(id -u)/com.acacia.social-autopilot"
 ```
 
-Setup is done when the preview email arrives and its photos open on Hank's phone. The first draft can take a while, because every photo is screened. If macOS asks for Keychain or Mail access, allow it. The Mini user must stay signed in.
+If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`.
+
+Setup is done when the preview email arrives and its photos open on Hank's phone. The first draft can take a while, because every photo is screened. If macOS asks for Keychain or Mail access, allow it. The Mini waits a minute for that at most, and tries again at the next cycle. The Mini user must stay signed in.
 
 ## Pause and resume
 
@@ -259,16 +269,18 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.acacia.social
 
 ### Restore the ledger from a backup
 
-An older ledger does not know the posts made after the backup, also when it was made while a week was being scheduled. It would schedule them twice, and it could not withdraw them. So compare it with the calendar first:
+An older ledger does not know the posts made after the backup. The Mini notices that the ledger is not the one it saved last, and **posts nothing until the calendar was compared**. A new or lost ledger is treated the same way.
 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
 2. Put the whole `ledger` folder back, photos included.
-3. Run `.venv/bin/python -m social.cli sweep`. Under **Waiting in Blotato but not in the ledger** it lists the posts the ledger does not know.
-4. In Blotato's calendar, delete every post on that list, except those you made there by hand. Run `sweep` again until only those are left.
-5. Run `remove` again for any photo removed since the backup. If an account changed since, run `confirm-accounts` again. If you ran `new-preview` since, run it again for that week.
+3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time.
+4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. It is finished when it says **COMPARED**.
+5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 
-The Mini gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
+If you resume without step 3, the Mini compares by itself. It goes on if nothing is unknown, and otherwise emails the list and waits.
+
+Until a listed post is deleted, the Mini may not withdraw it if its job loses the label. It also gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
 
 ## How it behaves
 
@@ -284,7 +296,7 @@ The Mini gives no warning about posts that were made after the backup and are al
 
 **Claude spending.** `maxTokensPerRun` (example 16000) limits one cycle, and `monthlySpendLimitCents` (example 1000, which is $10) limits a UTC month. At the limit, drafting stops; approvals and the permission sweep go on. Prices are in `social/claude.py`, last checked November 27, 2026.
 
-**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, which photo and job each post carries, the confirmed accounts and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
+**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, which photo and job each post carries, where each one was last seen in the calendar, and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
 
 ### When the Acacia facts change
 

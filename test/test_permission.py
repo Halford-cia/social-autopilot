@@ -23,7 +23,7 @@ class BeforeUpload(Mini):
                 sources = [d["photo"] and d["photo"]["source"]["project_id"]
                            for d in self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"]]
                 self.assertNotIn("701", sources)
-                self.confirm()  # a fresh ledger
+                self.fresh()
 
     def test_label_removed_after_the_preview_is_never_uploaded(self):
         self.tick()
@@ -164,7 +164,7 @@ class Sweep(Mini):
         self.web.fail["DELETE", "/v2/schedules/copy"] = 500
         self.web.labels["704"] = []
         self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
-        self.assertIn("a copy of a withdrawn photo", self.mail[0][2])
+        self.assertRegex(self.mail[0][2], "NOT DELETED, .*2026-12-03 · threads · .*a copy set for")
 
     def test_no_answer_from_companycam_deletes_nothing_and_tries_again(self):
         self.web.fail["GET", "/v2/projects/704"] = 503

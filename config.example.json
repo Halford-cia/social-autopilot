@@ -7,29 +7,34 @@
   "edenRepo": "~/social/stays",
   "brands": {
     "acacia": {
-      "photoPermissionTag": "Photo OK",
+      "photoPermissionTag": "<label on the job in CompanyCam>",
       "targets": {
         "instagram": {
-          "accountId": "<acacia-instagram>"
+          "accountId": "<acacia-instagram>",
+          "name": "<handle on the profile>"
         },
         "facebook": {
           "accountId": "<facebook-login>",
-          "pageId": "<acacia-page>"
+          "pageId": "<acacia-page>",
+          "name": "<name on the Page>"
         },
         "googlebusiness": {
           "accountId": "<google-login>",
-          "locationId": "<accounts/.../locations/...>"
+          "locationId": "<accounts/.../locations/...>",
+          "name": "<name on the Google profile>"
         }
       }
     },
     "eden": {
       "targets": {
         "instagram": {
-          "accountId": "<eden-instagram>"
+          "accountId": "<eden-instagram>",
+          "name": "<handle on the profile>"
         },
         "facebook": {
           "accountId": "<facebook-login>",
-          "pageId": "<eden-page>"
+          "pageId": "<eden-page>",
+          "name": "<name on the Page>"
         }
       }
     }

@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,7 +32,7 @@ class CommandLine(Mini):
         (self.root / "config.json").write_text(json.dumps(self.cfg))
         if not (self.root / "ledger").exists():
             (self.root / "ledger").symlink_to(self.root)
-        config = [] if args[0] in ("remove", "new-preview") else ["--config", str(self.root / "config.json")]
+        config = [] if args[0] in ("remove", "new-preview", "compare") else ["--config", str(self.root / "config.json")]
         out = []
         with (
             patch.object(sys, "argv", ["social", *args, *config]),
@@ -39,10 +40,20 @@ class CommandLine(Mini):
             patch("social.cli.secret", return_value="fixture"),
             patch("social.cli.now", lambda: self.now, create=True),
             patch("social.cli.Issues", side_effect=AssertionError("GitHub call")),
-            patch("builtins.input", side_effect=list(answers)),
+            patch("builtins.input", side_effect=self.person(answers)),
             patch("builtins.print", side_effect=lambda *a, **_: out.append(" ".join(map(str, a)))),
         ):
             return cli.main(), "\n".join(out)
+
+    def person(self, answers):
+        """Answers in turn. The ledger must be free every time a person is asked."""
+        left = list(answers)
+
+        def answer(_):
+            with State(self.root):
+                return left.pop(0)
+
+        return answer
 
     def of(self, key):
         """The waiting schedules that carry the same photo as this post."""
@@ -111,7 +122,7 @@ class NewPreview(CommandLine):
             row.update(status="held")
         self.save()
         page["pageId"] = "eden-corrected-page"
-        self.confirm(keep=True)
+        self.confirm()
         sent = len(self.web.sent)
         self.assertEqual(self.cli("new-preview")[0], 0)
         self.tick(datetime(2026, 11, 30, 9, tzinfo=CT))
@@ -399,6 +410,9 @@ class BrokenSettings(CommandLine):
             "no mailbox": lambda c: c.update(notificationEmail=""),
             "no Acacia block": lambda c: c["brands"].pop("acacia"),
             "an empty label": lambda c: c["brands"]["acacia"].update(photoPermissionTag=""),
+            "a missing label": lambda c: c["brands"]["acacia"].pop("photoPermissionTag"),
+            "a misspelled label key": lambda c: c["brands"]["acacia"].update(
+                photoPermisionTag=c["brands"]["acacia"].pop("photoPermissionTag")),
             "no brands": lambda c: c.pop("brands"),
         }
         schedules, status = dict(self.web.schedules), dict(self.web.status)
@@ -417,6 +431,40 @@ class BrokenSettings(CommandLine):
                     self.assertEqual(self.subjects().count("Social · config.json needs attention"), 1)
                     self.assertIn("Social · posts with a withdrawn photo", self.subjects())
                     self.assertEqual({m[0] for m in self.mail}, {"operator@example.invalid"})
+
+    def test_a_lost_custom_label_never_falls_back_to_another_one(self):
+        """The office uses Office Release. Job 702 loses it but still carries the old Photo OK."""
+        acacia = self.cfg["brands"]["acacia"]
+        acacia["photoPermissionTag"] = "Office Release"
+        self.web.labels = {str(n): ["Photo OK", "Office Release"] for n in range(701, 708)}
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 35)
+        self.web.labels["701"], self.web.labels["702"] = ["Office Release"], ["Photo OK"]
+        self.web.labels["703"] = ["Office Release"]
+        for breaking in (lambda: acacia.pop("photoPermissionTag"),
+                         lambda: acacia.update(photoPermissionTag="Photo OK") or self.cfg.update(approverId=0)):
+            breaking()
+            code, text = self.cli("sweep")
+            self.assertIn("the last good label “Office Release”", text)
+            jobs = {r["project"] for r in self.data["posts"].values()
+                    if r["status"] == "scheduled" and r.get("project")}
+            self.assertEqual(jobs, {"701", "703", "704", "705", "706", "707"})
+        self.assertEqual(len(self.web.schedules), 32)
+
+    def test_a_missing_label_stops_drafts_and_names_the_setting(self):
+        del self.brands["acacia"]["photoPermissionTag"]
+        self.cli("new-preview")
+        self.cli("tick")
+        self.assertEqual(len(self.repo.titles), 1)
+        self.assertIn("brands.acacia.photoPermissionTag is missing", str(self.mail))
+
+    def test_without_any_known_label_nothing_is_guessed(self):
+        self.data["settings"] = {}
+        self.save()
+        del self.brands["acacia"]["photoPermissionTag"]
+        code, text = self.cli("sweep")
+        self.assertEqual((code, len(self.web.schedules)), (1, 35))
+        self.assertIn("No permission label is known", text)
 
     def test_an_unreadable_or_missing_file_does_not_stop_it_either(self):
         for text in ('{"brands": ', "[]", None):
@@ -505,6 +553,63 @@ class Published(CommandLine):
         self.assertIn("MAY BE PUBLISHED, look for it on the platform: 2026-12-01 · facebook", self.mail[-1][2])
         self.assertEqual(self.mail[-1][2].count("Deleted: "), 3)
 
+    def test_a_published_copy_is_named_while_the_original_still_waits(self):
+        """Blotato still says "scheduled" for the original when the label goes."""
+        source = self.one("acacia/2026-12-01/facebook")
+        self.copy(source, "2026-12-01T16:00:00Z")
+        self.tick(datetime(2026, 12, 1, 9, tzinfo=CT))
+        del self.web.schedules["copy"]
+        self.tick(datetime(2026, 12, 1, 10, 30, tzinfo=CT))
+        self.web.labels["702"] = []
+        self.tick(datetime(2026, 12, 1, 11, tzinfo=CT))
+        body, warning = self.mail[-1][2], "2026-12-01 · facebook · CompanyCam job 702 · a copy set for Tue Dec 01, 10:00 AM CT"
+        self.assertEqual((body.count("Deleted: "), body.count("PUBLISHED")), (3, 1))
+        self.assertIn("MAY BE PUBLISHED, look for it on the platform: " + warning, body)
+        for days in (0, 9):  # and `remove` still says so later
+            self.now += timedelta(days=days)
+            code, text = self.cli("remove", "702")
+            self.assertEqual(code, 0)
+            self.assertIn("MAY BE PUBLISHED, look for it on the platform: " + warning, text)
+            self.assertIn("Tue Dec 01, 10:00 AM CT · Facebook Page · its time has passed", text)
+            self.assertIn("STILL TO DO", text)
+
+    def test_an_original_and_its_copies_that_all_went_out_are_each_named(self):
+        source = self.one("acacia/2026-12-01/facebook")
+        self.copy(source, "2026-12-01T16:00:00Z")
+        # And a copy in a feed that this post was never approved for.
+        other = json.loads(json.dumps(self.web.schedules[source]))
+        other["draft"]["target"] = {"targetType": "threads"}
+        self.web.schedules["threads"] = dict(other, scheduledAt="2026-12-01T17:00:00Z", sid="threads")
+        self.tick(datetime(2026, 12, 1, 9, tzinfo=CT))
+        for i in self.of("acacia/2026-12-01/facebook"):
+            self.web.publish(i)
+        self.web.labels["702"] = []
+        self.tick(datetime(2026, 12, 1, 13, tzinfo=CT))
+        body = self.mail[-1][2]
+        self.assertEqual((body.count("ALREADY PUBLISHED"), body.count("MAY BE PUBLISHED")), (3, 2))
+        self.assertIn("2026-12-01 · facebook · CompanyCam job 702 · Tue Dec 01, 12:15 PM CT", body)
+        self.assertIn("2026-12-01 · facebook · CompanyCam job 702 · a copy set for Tue Dec 01, 10:00 AM CT", body)
+        self.assertIn("2026-12-01 · threads · CompanyCam job 702 · a copy set for Tue Dec 01, 11:00 AM CT", body)
+
+    def test_a_copy_moved_before_the_next_cycle_is_not_taken_for_the_original(self):
+        """The calendar is read right after scheduling, so the original is known by its ID."""
+        CommandLine.setUp(self)
+        self.approved()  # and no later cycle
+        source = self.one("acacia/2026-12-01/facebook")
+        self.assertTrue(self.data["calendar"][source]["own"])
+        self.copy(source, "2026-12-01T18:15:00Z")  # a copy at the very same time
+        self.tick(datetime(2026, 12, 1, 9, tzinfo=CT))
+        self.assertFalse(self.data["calendar"]["copy"]["own"])
+
+    def test_a_move_that_gives_the_post_a_new_id_is_followed(self):
+        source = self.one("acacia/2026-12-01/facebook")
+        self.web.schedules["new-id"] = dict(self.web.schedules.pop(source), scheduledAt="2026-12-03T18:15:00Z")
+        self.web.labels["702"] = []
+        self.assertTrue(self.tick(datetime(2026, 12, 1, 9, tzinfo=CT)))
+        body = self.mail[-1][2]
+        self.assertEqual(body.count("Deleted: "), 3)
+        self.assertIn("moved to Thu Dec 03, 12:15 PM CT", body)
+
     def test_a_post_moved_to_a_later_day_is_still_reported_after_it(self):
         moved = self.of("acacia/2026-11-30/facebook")
         # Monday 8:15 AM is still ahead when Hank moves them.
@@ -516,7 +621,13 @@ class Published(CommandLine):
             self.web.publish(i)
         self.web.labels["701"] = []
         self.tick(datetime(2026, 12, 3, 13, tzinfo=CT))
-        self.assertEqual(self.mail[-1][2].count("ALREADY PUBLISHED"), 3)
+        body = self.mail[-1][2]
+        self.assertEqual(body.count("ALREADY PUBLISHED"), 3)
+        self.assertEqual(body.count("moved to Thu Dec 03, 12:15 PM CT"), 3)
+        self.tick(datetime(2026, 12, 20, 13, tzinfo=CT))
+        code, text = self.cli("remove", "701")  # weeks later it still says where and when
+        self.assertEqual(text.count("Thu Dec 03, 12:15 PM CT · "), 3)
+        self.assertEqual(text.count("ALREADY PUBLISHED"), 3)
 
     def test_a_moved_post_that_is_deleted_is_not_called_published(self):
         for i in self.of("acacia/2026-11-30/facebook"):
@@ -602,45 +713,138 @@ class PartlySent(CommandLine):
 
 
 class Backup(CommandLine):
+    """After a restored backup nothing is posted until the calendar was compared."""
+
+    def back_up(self):
+        return json.dumps(self.data), {f: f.read_bytes() for f in (self.root / "photos").glob("*.jpg")}
+
+    def restore(self, backup):
+        (self.root / "state.json").write_text(backup[0])
+        for file, data in backup[1].items():
+            file.write_bytes(data)
+
+    def listed(self):
+        return [line for line in self.cli("compare", answers=("no",))[1].split("\n") if line.startswith("  ")]
+
+    def google_was_away(self):
+        """28 posts, a backup, then Google comes back and its 7 posts follow."""
+        self.tick()
+        self.comment("/approve " + self.code())
+        name = self.web.names["acacia"].pop("googlebusiness")
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 28)
+        backup = self.back_up()
+        self.web.names["acacia"]["googlebusiness"] = name
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 35)
+        self.restore(backup)
+
+    def check_no_duplicates(self, count):
+        slots = [(s["draft"]["accountId"], s["scheduledAt"]) for s in self.web.schedules.values()]
+        self.assertEqual((len(slots), len(set(slots))), (count, count))
+
+    def test_a_feed_missing_from_the_backup_is_listed_and_nothing_is_posted_twice(self):
+        self.google_was_away()
+        for minutes in (15, 30):  # resumed without comparing
+            self.tick(SUNDAY + timedelta(hours=1, minutes=minutes))
+        self.check_no_duplicates(35)
+        self.assertEqual(self.subjects().count("Social · nothing is posted until you compare the calendar"), 1)
+        self.assertEqual(self.mail[-1][2].count("Google Business Profile"), 7)
+        listed = self.listed()
+        self.assertEqual((len(listed), sum("Google Business Profile" in line for line in listed)), (7, 7))
+        for i, s in list(self.web.schedules.items()):
+            if s["draft"]["target"]["targetType"] == "googlebusiness":
+                del self.web.schedules[i]
+        self.tick()  # the comparison is repeated by itself, and the seven posts are made again
+        self.check_no_duplicates(35)
+        self.assertEqual(self.data["previews"][0]["state"], "done")
+
+    def test_text_only_posts_are_matched_by_account_as_well_as_time(self):
+        """Two Pages post at the same time on Tuesday and Saturday, and no post has a photo."""
+        self.web.labels, self.eden_file = {}, None
+        self.tick()
+        self.comment("/approve " + self.code())
+        name = self.web.names["acacia"].pop("facebook")
+        self.tick()
+        backup, before = self.back_up(), set(self.web.schedules)
+        self.web.names["acacia"]["facebook"] = name
+        self.tick()
+        total = len(self.web.schedules)
+        self.restore(backup)
+        listed = self.listed()
+        self.assertEqual((len(listed), sum("Acacia Roofing · Facebook Page" in line for line in listed)), (7, 7))
+        for i in set(self.web.schedules) - before:
+            del self.web.schedules[i]
+        self.assertIn("COMPARED", self.cli("compare", answers=())[1])
+        self.tick()
+        self.check_no_duplicates(total)
+
     def test_a_backup_from_the_middle_of_scheduling_makes_no_duplicates(self):
         self.tick()
         self.comment("/approve " + self.code())
         self.web.fail["GET", "/v2/projects/703"] = 503
         self.tick()
-        ledger = json.loads(json.dumps(self.data))
-        photos = {f: f.read_bytes() for f in (self.root / "photos").iterdir()}
+        backup = self.back_up()
         self.web.fail.clear()
         self.tick()
-        self.assertEqual(len(self.web.schedules), 35)
-        self.data = ledger
-        self.save()
-        for file, data in photos.items():
-            file.write_bytes(data)
-        _, text = self.cli("sweep")
-        listed = [line for line in text.split("\n") if line.startswith("  ")]
+        self.restore(backup)
+        listed = self.listed()
         self.assertEqual(len(listed), 3)
         self.assertTrue(all("Wed Dec 02, 10:00 AM CT" in line for line in listed))
-        known = {r["media"] for r in self.data["posts"].values()}
-        for i, s in list(self.web.schedules.items()):
-            if not known & set(s["draft"]["content"]["mediaUrls"]):
-                del self.web.schedules[i]
-        self.assertNotIn("not in the ledger", self.cli("sweep")[1])
         self.tick()
-        self.assertEqual(len(self.web.schedules), 35)
-        slots = {(s["draft"]["accountId"], s["scheduledAt"]) for s in self.web.schedules.values()}
-        self.assertEqual(len(slots), 35)
+        self.check_no_duplicates(35)
 
-    def test_a_calendar_that_cannot_be_compared_is_not_called_finished(self):
+    def test_hank_can_keep_his_own_posts_and_is_asked_only_after_a_restore(self):
         self.approved()
-        with patch("social.cli.strangers", side_effect=RemoteError(503)):
-            code, text = self.cli("sweep")
-        self.assertEqual(code, 1)
-        self.assertIn("NOT FINISHED", text)
+        source = next(iter(self.web.schedules))
+        self.web.schedules["copy"] = dict(self.web.schedules[source], scheduledAt="2026-12-19T16:00:00Z")
+        code, text = self.cli("compare", answers=())  # nothing is on hold: no question
+        self.assertEqual((code, text.count("Sat Dec 19")), (0, 1))
+        backup = self.back_up()
+        self.tick()
+        self.restore(backup)
+        self.assertEqual(self.cli("compare", answers=("",))[0], 1)
+        self.assertTrue(self.data["compare"])
+        self.assertEqual(self.cli("compare")[0], 0)
+        self.assertFalse(self.data["compare"])
+        self.assertIn("copy", self.web.schedules)
 
-    def test_text_only_posts_are_known_by_their_slot(self):
-        self.web.labels = {}
+    def test_a_calendar_that_changes_or_cannot_be_read_keeps_the_hold(self):
+        self.google_was_away()
+
+        def answer(_):
+            self.web.schedules.pop(next(iter(self.web.to_delete)))
+            return "yes"
+
+        self.web.to_delete = [i for i, s in self.web.schedules.items()
+                              if s["draft"]["target"]["targetType"] == "googlebusiness"]
+        with patch.object(self, "person", lambda _: answer):
+            self.assertEqual(self.cli("compare")[0], 1)
+        self.assertTrue(self.data["compare"])
+        self.web.fail["GET", "/v2/schedules"] = 503
+        code, text = self.cli("compare", answers=())
+        self.assertEqual((code, "NOT DONE" in text), (1, True))
+        sent = len(self.web.sent)
+        self.assertFalse(self.tick())
+        self.assertEqual((len(self.web.sent), self.data["compare"]), (sent, True))
+
+    def test_any_command_after_a_restore_keeps_the_hold(self):
+        self.google_was_away()
+        self.now = MONDAY
+        self.cli("remove", "704")
+        sent = len(self.web.sent)
+        self.tick()
+        self.assertEqual(len(self.web.sent), sent)
+
+    def test_a_ledger_without_its_mark_is_compared_before_the_first_post(self):
         self.approved()
-        self.assertNotIn("not in the ledger", self.cli("sweep")[1])
+        (self.root / "state.json").unlink()  # the ledger is lost, and the calendar is not
+        self.repo.titles.clear()
+        self.repo.comments.clear()
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.tick()
+        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (35, 35))
 
 
 class SlowUpload(CommandLine):
@@ -662,55 +866,60 @@ class SlowUpload(CommandLine):
 
 
 class Accounts(CommandLine):
-    def test_two_places_with_one_name_need_the_id_too(self):
-        cfg, names = self.cfg["brands"]["acacia"]["targets"]["googlebusiness"], self.web.names
-        cfg["locationId"], names["acacia"]["googlebusiness"] = "accounts/1/locations/12", "Roofing North"
+    def twin(self, name, other):
+        """Two Google locations under one login, and config.json points to the wrong one."""
+        cfg = self.cfg["brands"]["acacia"]["targets"]["googlebusiness"]
+        cfg.update(locationId="accounts/1/locations/12", name=other)
+        self.web.names["acacia"]["googlebusiness"] = name
         real = self.web.blotato
 
         def twin(method, path, query, body):
             answer = real(method, path, query, body)
             if path.endswith(cfg["accountId"] + "/subaccounts"):
-                answer["items"].append(dict(answer["items"][0], id="accounts/1/locations/21"))
+                answer["items"].append(dict(answer["items"][0], id="accounts/1/locations/21", name=other))
             return answer
 
         self.web.blotato = twin
-        typed = ["eden instagram", "eden facebook", "acacia instagram", "acacia facebook", "Roofing North"]
-        code, _ = self.cli("confirm-accounts", answers=[*typed, "21"])
-        self.assertEqual(code, 1)
-        self.assertNotIn("googlebusiness", self.data["accounts"]["acacia"])
-        self.assertEqual(self.cli("confirm-accounts", answers=[*typed, "12"])[0], 0)
-        self.approved()
-        self.assertEqual(len(self.web.to("googlebusiness")), 7)
+
+    def test_two_places_whose_names_look_the_same_get_nothing(self):
+        for wrong in ("Roofing North", "Roofing  North", "roofing\u00a0north"):
+            with self.subTest(wrong=wrong):
+                self.setUp()
+                self.twin(wrong, "Roofing North")
+                code, text = self.cli("check-accounts")
+                self.assertEqual(code, 1)
+                self.assertIn("ID accounts/1/locations/12: one of two places with the same name", text)
+                self.approved()
+                self.assertEqual((self.web.to("googlebusiness"), len(self.web.sent)), ([], 28))
+
+    def test_check_accounts_neither_waits_nor_needs_the_ledger(self):
+        with State(self.root):
+            code, text = self.command("check-accounts", answers=())
+        self.assertEqual((code, text.count("OK      ")), (0, 5))
+        self.cfg["brands"]["eden"]["targets"]["facebook"]["name"] = "Another Page"
+        code, text = self.command("check-accounts", answers=())
+        self.assertEqual((code, text.count("NOT OK  ")), (1, 1))
+        self.assertIn("not the account named in config.json", text)
+        self.assertNotIn("eden facebook", text)  # what Blotato says is not offered as something to copy
+        del self.cfg["brands"]["eden"]["targets"]["facebook"]["name"]
+        self.assertIn("brands.eden.targets.facebook.name is missing", self.command("check-accounts", answers=())[1])
 
     def test_swapped_accounts_get_nothing(self):
-        """Neither handle names a brand, so only the mapping Hank confirmed can tell."""
+        """Neither handle names a brand, so only the names Hank read on the profiles can tell."""
         names, brands = self.web.names, self.cfg["brands"]
         names["eden"]["instagram"], names["acacia"]["instagram"] = "hillside_one", "hillside_two"
         self.confirm()
-        for table in (names, {b: brands[b]["targets"] for b in brands}):
-            table["eden"]["instagram"], table["acacia"]["instagram"] = (
-                table["acacia"]["instagram"], table["eden"]["instagram"])
+        self.web.cfg = json.loads(json.dumps(self.cfg))  # Blotato itself does not change
+        one, two = (brands[b]["targets"]["instagram"] for b in ("eden", "acacia"))
+        one["accountId"], two["accountId"] = two["accountId"], one["accountId"]
         self.approved()
         self.assertEqual(self.web.to("instagram"), [])
         self.assertEqual(len(self.web.to("facebook")), 14)
-        self.assertIn("Social · Stay Eden · Instagram is not the account you confirmed", self.subjects())
+        self.assertIn("Social · Stay Eden · Instagram is not the account named in config.json", self.subjects())
 
-    def test_nothing_is_drafted_before_the_accounts_are_confirmed(self):
-        (self.root / "state.json").unlink()
-        self.tick()
-        self.assertEqual(self.repo.titles, {})
-        self.assertIn("Social · Stay Eden · Instagram is not confirmed yet", self.subjects())
-
-    def test_confirm_compares_what_hank_reads_on_the_profile(self):
-        (self.root / "state.json").unlink()
-        typed = ["eden instagram", "EDEN  Facebook ", "@acacia instagram", "acacia facebook", "acacia googlebusiness"]
-        code, text = self.cli("confirm-accounts", answers=typed[:1] + ["Another Page"] + typed[2:])
-        self.assertEqual(code, 1)
-        self.assertIn("NOT CONFIRMED", text)
-        self.assertEqual(set(self.data["accounts"]["eden"]), {"instagram"})
-        code, _ = self.cli("confirm-accounts", answers=typed)
-        self.assertEqual(code, 0)
-        self.assertEqual(self.data["accounts"]["eden"]["facebook"]["pageId"], "eden-facebook-pageId")
+    def test_spaces_capitals_and_the_at_sign_make_no_difference(self):
+        self.cfg["brands"]["eden"]["targets"]["facebook"]["name"] = "EDEN  Facebook "
+        self.cfg["brands"]["eden"]["targets"]["instagram"]["name"] = "@Eden instagram"
         self.approved()
         self.assertEqual(len(self.web.sent), 35)
 
@@ -728,12 +937,16 @@ class Keys(Case):
                 run.return_value = Mock(returncode=44, stdout="")
                 with self.assertRaises(ValueError):
                     secret(name)
+                run.side_effect = subprocess.TimeoutExpired("security", 60)  # macOS asks for access and nobody is there
+                with self.assertRaisesRegex(MissingKey, name + " could not be read"):
+                    secret(name)
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
 
 
 class Recovery(Case):
     def test_restoring_a_backup_pauses_clears_the_calendar_and_starts_a_new_preview(self):
         text = (Path(__file__).parents[1] / "README.md").read_text()
         part = text.split("### Restore the ledger from a backup", 1)[1].split("\n## ", 1)[0]
-        steps = ["launchctl disable", "Put the whole", "social.cli sweep", "delete every", "launchctl enable"]
+        steps = ["launchctl disable", "Put the whole", "social.cli compare", "delete the posts", "launchctl enable"]
         self.assertEqual(sorted(steps, key=part.index), steps)
 

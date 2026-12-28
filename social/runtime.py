@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 import secrets
+import unicodedata
 from collections import Counter
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from urllib.parse import quote
 
 from .api import MissingKey, pages, request, secret
@@ -14,9 +16,9 @@ from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, queue_email, valid_address
 from .media import companycam, media_picker, photo_ref, project_permission, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, plan, render
+from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
-from .sweep import sweep
+from .sweep import observe, strangers, sweep, waiting
 from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, schedule
 from .writing import write_week
 
@@ -25,7 +27,8 @@ LEDGER = {
     "previews": [],  # one per issue: week, brands, code, exact body, state, the photo under each post number
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
     "uploads": {},  # brand/date/photo fingerprint: the photo's Blotato address
-    "accounts": {},  # brand: {platform: the IDs and name Hank confirmed}
+    "calendar": {},  # Blotato's schedule ID: feed and last seen time of every post with one of our photos
+    "compare": False,  # the ledger may be a restored backup: nothing is posted until the calendar was compared
     "removed": [],  # photos Hank took out for good
     "settings": {},  # the last good label and mailbox: a broken config.json never stops a withdrawal
     "redraft": [],  # weeks Hank asked a new preview for
@@ -36,8 +39,16 @@ LEDGER = {
 }
 
 
+# The name of the ledger's last save, kept apart from the ledger. Backups leave Caches out, so a restored
+# ledger does not match it. If macOS clears it, the calendar is compared once more and nothing else happens.
+MARK = Path.home() / "Library/Caches/social-autopilot/last-save"
+
+
 class State:
-    """Run one cycle at a time and fsync each write intent before contacting the API."""
+    """Run one cycle at a time and fsync each write intent before contacting the API.
+
+    Nobody may be asked anything inside this block: the permission check waits for the lock.
+    """
 
     def __init__(self, root):
         self.root = root
@@ -50,12 +61,15 @@ class State:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved = json.loads(self.file.read_text()) if self.file.exists() else {}
             self.data = json.loads(json.dumps(LEDGER)) | saved
+            if not MARK.exists() or MARK.read_text() != self.data.get("save"):
+                self.data["compare"] = True
         except BaseException:
             self.lock.close()
             raise
         return self
 
     def save(self):
+        self.data["save"] = secrets.token_hex(8)
         tmp = self.root / "state.tmp"
         with tmp.open("w") as out:
             out.write(json.dumps(self.data, sort_keys=True))
@@ -67,41 +81,47 @@ class State:
             os.fsync(fd)
         finally:
             os.close(fd)
+        MARK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        MARK.write_text(self.data["save"])
 
     def __exit__(self, *_):
         self.lock.close()
 
 
+EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.json"
+
+
+def wrong_settings(example, cfg, name=""):
+    """What is wrong, by the setting's name. Every setting of config.example.json is needed: none has a default."""
+    if isinstance(example, dict):
+        if not isinstance(cfg, dict):
+            return [f"{name or 'the file'} is not a group of settings"]
+        found = [f"{name}{'.' * bool(name)}{key} is not a setting; check its spelling" for key in cfg if key not in example]
+        for key, part in example.items():
+            path = f"{name}{'.' * bool(name)}{key}"
+            found += wrong_settings(part, cfg[key], path) if key in cfg else [f"{path} is missing"]
+        return found
+    if type(cfg) is not type(example):
+        return [f"{name} must be {'text in quotes' if isinstance(example, str) else 'a whole number'}"]
+    if isinstance(cfg, str) and not cfg.strip():
+        return [f"{name} is blank"]
+    return [f"{name} is not filled in"] if isinstance(cfg, str) and cfg.startswith("<") else []
+
+
 def validate_config(cfg):
+    if found := wrong_settings(json.loads(EXAMPLE.read_text()), cfg):
+        raise ValueError("; ".join(found))
     validate_limits(cfg["claude"])
-    if type(cfg["approverId"]) is not int or cfg["approverId"] < 1:
-        raise ValueError("Set the GitHub numeric ID of the approver")
-    if not valid_address(cfg.get("notificationEmail")) or cfg["notificationEmail"].startswith("<"):
-        raise ValueError("Set notificationEmail to Hank's mailbox")
-    if set(cfg["brands"]) != set(BRANDS):
-        raise ValueError("Configure both brands")
-    tag = permission_tag(cfg)
-    if not isinstance(tag, str) or not tag.strip():
-        raise ValueError("Set photoPermissionTag to the office's CompanyCam label")
+    if cfg["approverId"] < 1:
+        raise ValueError("approverId is not a GitHub numeric ID")
+    if not valid_address(cfg["notificationEmail"]):
+        raise ValueError("notificationEmail is not one email address")
     used = set()
-    for brand, block in cfg["brands"].items():
-        targets = block["targets"]
-        if set(targets) != set(FEEDS[brand]):
-            raise ValueError("Check brand channels")
-        for platform, dest in targets.items():
-            fields = {"accountId"} | {"facebook": {"pageId"}, "googlebusiness": {"locationId"}}.get(platform, set())
-            if set(dest) != fields or not all(
-                isinstance(v, str) and v.strip() and not v.startswith("<") for v in dest.values()
-            ):
-                raise ValueError("Set the account and destination IDs")
-            owner = (platform, dest.get("pageId") or dest.get("locationId") or dest["accountId"])
-            if owner in used:
-                raise ValueError("A social destination belongs to only one brand")
-            used.add(owner)
-
-
-def permission_tag(cfg):
-    return cfg["brands"]["acacia"].get("photoPermissionTag", "Photo OK")
+    for brand in BRANDS:
+        for platform, dest in cfg["brands"][brand]["targets"].items():
+            if (platform, place(dest)) in used:
+                raise ValueError(f"brands.{brand}.targets.{platform} is the same account as another brand's")
+            used.add((platform, place(dest)))
 
 
 def read_settings(file):
@@ -111,32 +131,33 @@ def read_settings(file):
         cfg = json.loads(file.expanduser().read_text())
         validate_config(cfg)
     except Exception as exc:  # noqa: BLE001 - these texts name settings and never quote a value
-        return cfg if isinstance(cfg, dict) else {}, f"{type(exc).__name__}: {exc}"
+        why = str(exc) if type(exc) is ValueError else f"the file cannot be read ({type(exc).__name__}: {exc})"
+        return cfg if isinstance(cfg, dict) else {}, why
     return cfg, None
 
 
-def withdrawal_settings(cfg, saved):
-    """(label, mailbox): all that taking a post down needs. Each falls back to the last good one."""
-    try:
-        label = permission_tag(cfg)
-    except (AttributeError, KeyError, TypeError):
-        label = None
-    if not isinstance(label, str) or not label.strip():
-        label = saved.get("label", "Photo OK")
+def withdrawal_settings(cfg, saved, problem):
+    """(label, mailbox): all that taking a post down needs.
+
+    While anything is wrong with config.json, the label is the last one that came from a good file, and
+    never a default: another label would keep the wrong posts. None means that no label was ever known.
+    """
+    label = saved.get("label") if problem else cfg["brands"]["acacia"]["photoPermissionTag"]
     mailbox = cfg.get("notificationEmail")
-    if not valid_address(mailbox):
-        mailbox = saved.get("mailbox")
-    return label, mailbox
+    return label, mailbox if valid_address(mailbox) else saved.get("mailbox")
 
 
-TWIN = " · ID "
+def plain(name):
+    """How two names are compared, everywhere: spaces, capitals and a leading @ make no difference."""
+    return " ".join(unicodedata.normalize("NFKC", name).split()).removeprefix("@").casefold()
 
 
-def reported_destinations(brand, cfg, api):
+def check_destinations(brand, cfg, api):
     """({platform: configured IDs plus the name Blotato reports}, [(platform, problem)]).
 
-    A destination that is missing, unnamed or named for the other brand is left out and the rest keep
-    working. A lookup that fails raises, so a Blotato outage is retried and never read as "missing".
+    config.json holds each ID and the name Hank read on the profile itself. Blotato must report that name
+    for that ID, and for no other place under the same login. A destination that fails is left out and the
+    rest keep working. A lookup that fails raises, so a Blotato outage is retried and never read as "missing".
     """
     accounts = {item["id"]: item for item in api.get("/users/me/accounts")["items"]}
     other = next(b for b in BRANDS if b != brand)
@@ -147,39 +168,28 @@ def reported_destinations(brand, cfg, api):
         if account.get("platform") != platform:
             problems.append((platform, "not connected"))
             continue
+        names = []
         if platform == "instagram":
             handle = str(account.get("username") or "").strip()
             name = "@" + handle if handle else ""
         else:
             subs = api.get("/users/me/accounts/" + quote(aid, safe="") + "/subaccounts")["items"]
-            want = target.get("pageId") or target.get("locationId")
-            match = [s for s in subs if s.get("accountId") == aid and s.get("id") == want]
+            names = [plain(str(s.get("name") or "")) for s in subs]
+            match = [s for s in subs if s.get("accountId") == aid and s.get("id") == place(target)]
             if len(match) != 1:
                 problems.append((platform, "not connected"))
                 continue
             name = str(match[0].get("name") or "").strip()
-            if name and sum(str(s.get("name") or "").strip().casefold() == name.casefold() for s in subs) > 1:
-                name += TWIN + want.split("/")[-1]  # the name alone cannot tell them apart
         if not name:
             problems.append((platform, "reported without a name"))
         elif other in name.casefold():
             problems.append((platform, "named for the other brand"))
+        elif plain(name) != plain(target["name"]):
+            problems.append((platform, "not the account named in config.json"))
+        elif names.count(plain(name)) > 1:
+            problems.append((platform, "one of two places with the same name"))
         else:
             resolved[platform] = dict(target, name=name)
-    return resolved, problems
-
-
-def check_destinations(brand, cfg, api, confirmed):
-    """The reported destinations, keeping only those equal, by ID and name, to what Hank confirmed."""
-    reported, problems = reported_destinations(brand, cfg, api)
-    resolved = {}
-    for platform, dest in reported.items():
-        if platform not in confirmed:
-            problems.append((platform, "not confirmed yet"))
-        elif confirmed[platform] != dest:
-            problems.append((platform, "not the account you confirmed"))
-        else:
-            resolved[platform] = dest
     return resolved, problems
 
 
@@ -240,7 +250,7 @@ class Cycle:
         self.failed = False
         self.found, self.fetched = {}, False
         self.problem = problem  # what is wrong with config.json: then only withdrawals run
-        self.label, self.mailbox = withdrawal_settings(cfg, store.data["settings"])
+        self.label, self.mailbox = withdrawal_settings(cfg, store.data["settings"], problem)
         if not problem:
             store.data["settings"] = dict(label=self.label, mailbox=self.mailbox)
 
@@ -261,13 +271,17 @@ class Cycle:
         self.failed = True
         self.tell(
             "Social · config.json needs attention",
-            f"The Mini cannot use its settings: {self.problem}\n\nNothing is drafted, approved or scheduled until "
-            f"config.json is corrected. Photo permission is still checked every 15 minutes, with the label "
-            f"“{self.label}”, and `remove` still works.",
+            f"The Mini cannot use its settings: {self.problem}.\n\nNothing is drafted, approved or scheduled until "
+            f"config.json is corrected. {self.check_goes_on()}, and `remove` still works.",
             once=f"{self.today}/settings/{self.problem}",
         )
 
+    def check_goes_on(self):
+        return (f"Photo permission is still checked, with the last good label “{self.label}”" if self.label
+                else "No permission label is known yet, so only photos you removed are taken down")
+
     def everything_else(self):
+        self.step("calendar comparison", self.compare)
         self.step("approvals repository", self.connect)
         if self.issues:
             self.step("approvals", self.approvals)
@@ -296,16 +310,30 @@ class Cycle:
     def tell(self, subject, body, once=None):
         queue_email(self.store, subject, body, once=once)
 
+    def compare(self):
+        """After a restored backup the calendar can hold posts the ledger does not know."""
+        if not self.store.data["compare"]:
+            return
+        if found := strangers(self.store.data, waiting(self.api)):
+            self.tell(
+                "Social · nothing is posted until you compare the calendar",
+                "The ledger is new or came from a backup, and these posts wait in Blotato without being in it:\n\n"
+                + "\n".join(found) + "\n\nDelete the ones the Mini made in Blotato's calendar: it makes them again if "
+                f"their week is approved. To keep the rest, run this on the Mini:\n{CLI} compare",
+                once=f"{self.today}/compare",
+            )
+            return
+        self.store.data["compare"] = False
+        self.store.save()
+
     def destinations(self, brand):
         if brand not in self.found:
-            confirmed = self.store.data["accounts"].get(brand, {})
-            resolved, problems = check_destinations(brand, self.cfg, self.api, confirmed)
+            resolved, problems = check_destinations(brand, self.cfg, self.api)
             for platform, problem in problems:
                 self.tell(
                     f"Social · {BRANDS[brand]} · {LABELS[platform]} is {problem}",
-                    "Nothing new is scheduled there until it is fixed. Check the connection in Blotato and the ID "
-                    "in config.json (`.venv/bin/python -m social.cli accounts` lists them). If the account itself is "
-                    "new or was renamed, run `.venv/bin/python -m social.cli confirm-accounts`.",
+                    "Nothing new is scheduled there until it is fixed. Check the connection in Blotato, and the ID and "
+                    f"name in config.json. `{CLI} check-accounts` shows both.",
                     once=f"{self.today}/{brand}/{platform}",
                 )
             self.found[brand] = resolved
@@ -318,6 +346,8 @@ class Cycle:
         today, reader = self.today.isoformat(), []
 
         def permitted(job):
+            if not self.label:
+                return "retry"
             if not reader:
                 reader.append(companycam(secret("COMPANYCAM_API_KEY"), request)[1])
             return project_permission(reader[0], job, self.label)
@@ -460,6 +490,7 @@ class Cycle:
     def hand_over(self, preview):
         batches = self.batches(preview)
         done = [self.step(f"{BRANDS[b['brand']]} scheduling", self.hand_over_brand, preview, b) for b in batches]
+        self.step("calendar", self.look)
         if not all(done):
             return
         preview["state"] = "done"
@@ -490,10 +521,17 @@ class Cycle:
             once=f"{preview['code']}/done",
         )
 
+    def look(self):
+        """See the new posts in the calendar at once, before anyone can move or copy them there."""
+        observe(self.store.data, waiting(self.api), self.clock())
+        self.store.save()
+
     def hand_over_brand(self, preview, batch):
         if last_slot(batch) < self.clock():
             close_out(batch, self.store)
             return True
+        if self.store.data["compare"]:
+            return False
         dropped = {tuple(d) for d in preview["dropped"]}
         check(batch["brand"], self.cfg, captions(batch), live=True)
         return schedule(

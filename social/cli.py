@@ -6,13 +6,13 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from .api import Blotato, MissingKey, secret
+from .api import Blotato, MissingKey, RemoteError, secret
 from .claude import Claude
 from .issues import Issues
 from .mail import flush
-from .planner import BRANDS, CT, FEEDS, LABELS, plan, render
-from .runtime import TWIN, Cycle, State, read_settings, reported_destinations, request_preview
-from .sweep import Unclear, describe, find_photos, remove, strangers
+from .planner import BRANDS, CT, FEEDS, LABELS, place, plan, render
+from .runtime import Cycle, State, check_destinations, read_settings, request_preview
+from .sweep import Unclear, describe, find_photos, remove, strangers, waiting
 from .writing import write_week
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,40 +91,50 @@ def approvals_repo(cfg):
     return issues
 
 
-def confirm_accounts(cfg, store, api):
-    """Hank types what each brand's own profile says. It must be the account behind the ID in config.json.
-
-    What Blotato reports is shown only after he has typed, so a swapped ID cannot be waved through.
-    """
-    def plain(name):
-        return " ".join(name.split()).removeprefix("@").casefold()
-
+def check_accounts(cfg, api):
+    """Compare config.json with Blotato. It reads only, and needs neither the ledger nor an answer."""
     complete = True
-    print("Open each profile on your phone and type its name exactly as the profile shows it.")
     for brand in BRANDS:
-        reported, problems = reported_destinations(brand, cfg, api)
-        why, confirmed = dict(problems), {}
+        found, problems = check_destinations(brand, cfg, api)
+        why = dict(problems)
         for platform in FEEDS[brand]:
-            feed = f"{BRANDS[brand]} · {LABELS[platform]}"
-            if platform not in reported:
-                print(f"NOT CONFIRMED: {feed} is {why[platform]} in Blotato.")
-                continue
-            dest = reported[platform]
-            ref = dest.get("pageId") or dest.get("locationId") or dest["accountId"]
-            typed = input(f"{feed} ({'handle' if platform == 'instagram' else 'name'}): ")
-            if TWIN in dest["name"]:
-                typed += TWIN + input("  Two have this name. Type the ID from this one's own settings, not from config.json: ")
-            if plain(typed) == plain(dest["name"]):
-                confirmed[platform] = dest
-                print(f"  Confirmed: “{dest['name']}”, ID {ref}")
-            else:
-                print(f"NOT CONFIRMED: the ID in config.json ({ref}) belongs to “{dest['name']}”.")
-        store.data["accounts"][brand] = confirmed
-        store.save()
-        complete = complete and set(confirmed) == set(FEEDS[brand])
-    print("Every account is confirmed." if complete else
-          "Nothing is posted to an account that is not confirmed. Fix config.json or Blotato and run this again.")
+            target = cfg["brands"][brand]["targets"][platform]
+            line = f"{BRANDS[brand]} · {LABELS[platform]} · “{target['name']}” · ID {place(target)}"
+            print(f"OK      {line}" if platform in found else f"NOT OK  {line}: {why[platform]}")
+        complete = complete and not problems
+    print("Every account is right." if complete else
+          "Nothing is posted to an account that is NOT OK. If its name in config.json is what the profile shows on "
+          "your phone, the ID is wrong: correct it. Two places with the same name must be renamed first.")
     return 0 if complete else 1
+
+
+def compare_calendar(api):
+    """After a restored backup: Hank decides about the waiting posts the ledger does not account for."""
+    ledger = DATA / "ledger"
+    with State(ledger) as store:
+        found, held = strangers(store.data, waiting(api)), store.data["compare"]
+        if not found:
+            store.data["compare"] = False
+        store.save()
+    if not found:
+        print("COMPARED: every waiting post in Blotato is in the ledger.")
+        return 0
+    print("\n".join(["Waiting in Blotato but not in the ledger:", *found]))
+    if not held:
+        print("COMPARED: nothing is on hold. These are posts you made, copied or moved by hand.")
+        return 0
+    # The ledger is free while the question waits.
+    if input("Did you make, copy or move ALL of these by hand, and do you want to keep them? Type yes: ").strip().lower() != "yes":
+        print("ON HOLD: nothing new is posted. Delete the posts the Mini made in Blotato's calendar, then run this again.")
+        return 1
+    with State(ledger) as store:
+        if strangers(store.data, waiting(api)) != found:
+            print("ON HOLD: the calendar changed in the meantime. Run this again.")
+            return 1
+        store.data["compare"] = False
+        store.save()
+    print("COMPARED: these posts stay, and the Mini goes on at its next cycle.")
+    return 0
 
 
 def remove_photo(what, post):
@@ -162,19 +172,16 @@ def remove_photo(what, post):
 
 
 def check_permissions(cycle, store):
-    lines, finished, unknown = [], False, []
+    lines, finished = [], False
     if cycle.problem:
         cycle.broken_settings()
-        print(f"config.json needs attention: {cycle.problem}\nThe check runs with the label “{cycle.label}”.")
+        print(f"config.json needs attention: {cycle.problem}.\n{cycle.check_goes_on()}.")
     try:
         lines, finished = cycle.permissions(manual=True)
-        unknown = strangers(store, cycle.api)
     except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
         finished = False
         print(f"The check stopped ({type(exc).__name__}).")
     print("\n".join(lines or ["No post was deleted."]))
-    if unknown:
-        print("\n".join(["Waiting in Blotato but not in the ledger, so the Mini cannot withdraw them:", *unknown]))
     print("Finished: every job behind a waiting Acacia photo was checked." if finished else
           "NOT FINISHED: some posts could not be checked or removed. This command does not repeat by itself: run it "
           "again, or delete the posts in Blotato's calendar by hand.")
@@ -206,10 +213,11 @@ def arguments():
     for name, text in [
         ("tick", "run one cycle"),
         ("sweep", "check every waiting photo's permission now"),
-        ("confirm-accounts", "confirm once which accounts belong to which brand"),
+        ("check-accounts", "check the account IDs and names in config.json"),
     ]:
         subs.add_parser(name, help=text).add_argument("--config", type=Path, default=CONFIG)
     subs.add_parser("accounts", help="read connected destination IDs for setup")
+    subs.add_parser("compare", help="after restoring a backup: list waiting posts the ledger does not know")
     out = subs.add_parser("remove", help="delete a photo's posts from Blotato's calendar now")
     out.add_argument("what", help="a CompanyCam job number, or the code of a preview")
     out.add_argument("post", nargs="?", help="with a code: the post number in that preview (A4, E2)")
@@ -233,14 +241,20 @@ def run(args):
         print(f"The preview for the week of {week} is replaced. The new one comes by email after the next cycle. If "
               "the Mini is paused, resume it first." if week else "There is no preview of a coming week to replace.")
         return 0 if week else 1
-    cfg, problem = read_settings(args.config)
     api = Blotato(lambda: secret("BLOTATO_API_KEY"))
+    if args.command == "compare":
+        try:
+            return compare_calendar(api)
+        except (RemoteError, MissingKey) as exc:
+            print(f"NOT DONE: Blotato's calendar could not be read ({exc}). Run this again.")
+            return 1
+    cfg, problem = read_settings(args.config)
+    if args.command == "check-accounts":
+        if problem:
+            print(f"NOT DONE: config.json needs attention: {problem}")
+            return 1
+        return check_accounts(cfg, api)
     with State(DATA / "ledger") as store:
-        if args.command == "confirm-accounts":
-            if problem:
-                print(f"NOT DONE: config.json needs attention: {problem}")
-                return 1
-            return confirm_accounts(cfg, store, api)
         writer = None if problem else Claude(cfg["claude"], store)
         cycle = Cycle(cfg, store, api, lambda: approvals_repo(cfg), writer, problem=problem)
         if args.command == "tick":

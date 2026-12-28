@@ -18,7 +18,7 @@ from social.editorial import CARDS, PATTERNS, material, validate_caption
 from social.issues import Issues
 from social.mail import send_email
 from social.planner import caption, identity, plan, render, verify_copy
-from social.runtime import State, reported_destinations, validate_config
+from social.runtime import State, check_destinations, validate_config
 from social.sources import blob_sha, check, validate_sources
 from social.writing import write_week
 
@@ -163,6 +163,22 @@ class Setup(Case):
             change(cfg)
             with self.assertRaises(ValueError):
                 validate_config(cfg)
+        for change, told in [
+            (lambda c: c["brands"]["acacia"].pop("photoPermissionTag"), "brands.acacia.photoPermissionTag is missing"),
+            (lambda c: c["brands"]["acacia"].update(photoPermissionTag=""), "brands.acacia.photoPermissionTag is blank"),
+            (lambda c: c["brands"]["acacia"].update(photoPermisionTag=c["brands"]["acacia"].pop("photoPermissionTag")),
+             "brands.acacia.photoPermisionTag is not a setting; check its spelling; "
+             "brands.acacia.photoPermissionTag is missing"),
+            (lambda c: c["brands"]["eden"]["targets"]["facebook"].pop("name"), "brands.eden.targets.facebook.name is missing"),
+            (lambda c: c.update(brands=[]), "brands is not a group of settings"),
+            (lambda c: c["claude"].update(maxTokensPerRun="16000"), "claude.maxTokensPerRun must be a whole number"),
+            (lambda c: c.update(brief="<path>"), "brief is not filled in"),
+        ]:
+            cfg = config()
+            change(cfg)
+            with self.assertRaises(ValueError) as caught:
+                validate_config(cfg)
+            self.assertEqual(str(caught.exception), told)
         with self.assertRaises(ValueError):
             validate_config(cli.load_example())  # placeholders are not a config
 
@@ -170,11 +186,12 @@ class Setup(Case):
         cfg = config()
         api = Mock()
         targets = cfg["brands"]["eden"]["targets"]
+        targets["facebook"]["name"] = "Stay Eden"
         accounts = [dict(id=targets["instagram"]["accountId"], platform="instagram", username="acacia_roofing"),
                     dict(id=targets["facebook"]["accountId"], platform="facebook")]
         page = dict(id=targets["facebook"]["pageId"], accountId=targets["facebook"]["accountId"], name="Stay Eden")
         api.get.side_effect = lambda path: {"items": [page] if path.endswith("subaccounts") else accounts}
-        resolved, problems = reported_destinations("eden", cfg, api)
+        resolved, problems = check_destinations("eden", cfg, api)
         self.assertEqual(resolved, {"facebook": dict(targets["facebook"], name="Stay Eden")})
         self.assertEqual(problems, [("instagram", "named for the other brand")])
 

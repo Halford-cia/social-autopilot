@@ -20,6 +20,11 @@ PREFIX = {"acacia": "A", "eden": "E"}
 CODES = {"ig": "instagram", "fb": "facebook", "gbp": "googlebusiness"}
 
 
+def place(target):
+    """The one ID that says where a post goes: a Page, a Google location or an Instagram account."""
+    return target.get("pageId") or target.get("locationId") or target.get("accountId")
+
+
 def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, platform: False):
     """Seven days for one brand. `media(card source)` returns {"sha", "link", "source"} for a cleared
     photo kept on the Mini, or None. Only destinations Blotato verified are listed. `taken` leaves out

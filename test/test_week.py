@@ -192,7 +192,7 @@ class Approval(Mini):
     def test_a_different_account_after_the_preview_gets_nothing(self):
         self.tick()
         self.comment("/approve " + self.code())
-        self.web.names["eden"]["facebook"] = "Another Page"  # not the one Hank confirmed: waits
+        self.web.names["eden"]["facebook"] = "Another Page"  # not the name in config.json: waits
         del self.web.names["acacia"]["googlebusiness"]  # not reported now: waits, then posts when it is back
         self.tick()
         self.assertEqual(self.web.to("facebook", "eden"), [])
@@ -201,7 +201,7 @@ class Approval(Mini):
         self.web.names["acacia"]["googlebusiness"] = "acacia googlebusiness"
         self.tick()
         self.assertEqual(len(self.web.to("googlebusiness")), 7)
-        self.confirm(keep=True)  # Hank confirms the new Page, but this preview showed the old one
+        self.confirm()  # Hank enters the new Page's name, but this preview showed the old one
         self.tick()
         self.assertEqual(self.web.to("facebook", "eden"), [])
         self.assertEqual(set(self.statuses("eden/2026-12-01").values()), {"scheduled", "held"})
