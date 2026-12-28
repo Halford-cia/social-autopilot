@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from functools import cached_property
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -11,6 +12,10 @@ class RemoteError(RuntimeError):
     def __init__(self, status=0):
         self.status = status
         super().__init__("Remote request failed" + (f" (HTTP {status})" if status else ""))
+
+
+class MissingKey(ValueError):
+    """The text names the key and nothing private."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -42,7 +47,7 @@ def secret(name):
         check=False,
     )
     if result.returncode or not result.stdout.strip():
-        raise ValueError("Missing runtime credential: " + name)
+        raise MissingKey(name + " is not in Keychain")
     return result.stdout.strip()
 
 
@@ -61,9 +66,14 @@ def https(url, *, public=False):
 
 class Blotato:
     def __init__(self, key, send=request):
-        self.headers = {"blotato-api-key": key, "Content-Type": "application/json"}
+        self.key = key  # or a function that reads it, so that a missing key is reported by the step that needs it
         self.base = "https://backend.blotato.com/v2"
         self.send = send
+
+    @cached_property
+    def headers(self):
+        key = self.key() if callable(self.key) else self.key
+        return {"blotato-api-key": key, "Content-Type": "application/json"}
 
     def get(self, path, **params):
         query = "?" + urlencode(params, doseq=True) if params else ""

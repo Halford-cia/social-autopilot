@@ -18,10 +18,10 @@ Run these on the Mini, in `~/social/social-autopilot`. Each starts with `.venv/b
 
 | Command | What it does |
 | --- | --- |
-| `remove A4` | Deletes that photo's posts from Blotato's calendar now, confirms it, and never uses the photo again |
-| `remove 12345` | The same for the photos used from CompanyCam job 12345 |
+| `remove 12345` | Takes out every photo the Mini knows from CompanyCam job 12345: shows the posts, asks once, deletes them from Blotato's calendar, confirms it, and never uses the photos again |
+| `remove 1a2b3c4d5e6f A4` | The same for one photo: the one at A4 in the preview with that code |
 | `new-preview` | Replaces a week's preview with a new one under a new code |
-| `sweep` | Checks every waiting Acacia photo's permission once, now |
+| `sweep` | Checks every waiting Acacia photo's permission once, now, and lists waiting posts the Mini does not know |
 | `confirm-accounts` | Confirms which accounts belong to which brand |
 | `accounts` | Lists the account IDs in Blotato |
 
@@ -56,9 +56,9 @@ The Mini reads the issue every 15 minutes. It then emails what was scheduled, an
 .venv/bin/python -m social.cli new-preview
 ```
 
-Use it after a cancelled preview, after correcting an account, or if you want another draft. The old preview is closed and its code stops working. The new one arrives by email after the next cycle, and it needs its own approval.
+Use it after a cancelled preview, after correcting an account, or if you want another draft. The old preview is closed and its code can no longer approve anything. The new one arrives by email after the next cycle, and it needs its own approval.
 
-Posts already in Blotato, marked **UNKNOWN** or taken out for permission stay as they are and are not offered again. Posts that were dropped, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
+Posts already in Blotato, marked **UNKNOWN** or taken out for permission stay as they are and are not offered again. The new preview lists them at the top, and so does the email after its approval. Posts that were dropped, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
 
 ## Acacia photo permission
 
@@ -67,12 +67,14 @@ When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as
 **If a customer changes their mind:**
 
 1. Remove the **Photo OK** label from the job in CompanyCam. The Mini deletes the job's waiting posts at its next cycle.
-2. If it cannot wait, run `.venv/bin/python -m social.cli remove 12345` with the job number, or `remove A4` with the post number. It is finished only when it prints **CONFIRMED**.
-3. Take down posts that are already published yourself, on the platform. The Mini cannot.
+2. If it cannot wait, run `.venv/bin/python -m social.cli remove 12345` with the job number. That number is at the end of the job's address in CompanyCam's web app. The command shows the photos and posts and asks once. It is finished only when it prints **CONFIRMED**.
+3. Take down posts that are already published yourself, on the platform. The Mini cannot. Look for every post the command or the email marks **ALREADY PUBLISHED** or **MAY BE PUBLISHED**.
 
-The job number is in the Mini's emails and at the end of the job's address in CompanyCam's web app.
+To take out one photo, use the code of the preview it was in, and its number there: `remove 1a2b3c4d5e6f A4`. The code is at the end of the preview's title and in the email that says the week is in Blotato. It keeps its meaning after a new preview, although it can no longer approve anything. The same number can be another photo in another preview, so `remove A4` alone is refused as soon as it could mean two photos, and the choices are listed. Stay Eden photos work the same way (`remove 1a2b3c4d5e6f E2`).
 
-`remove` blocks the photos the Mini has already used or drafted, not the whole job. Only removing the label keeps the job's other photos out. It also works for Stay Eden photos (`remove E2`).
+`remove` blocks the photos the Mini has already used or drafted, not the whole job. Only removing the label keeps the job's other photos out.
+
+Taking posts down needs only the ledger and the Blotato and CompanyCam keys. If something in `config.json` is wrong, drafting and scheduling stop with an email, and the permission check goes on with the label from `config.json`, or the last good one if that is missing.
 
 The label is checked three times:
 
@@ -84,7 +86,7 @@ The label is checked three times:
 
 - Cycles start every 15 minutes. One that is drafting photos can take much longer, and the next check waits for it. Commands answer **NOT DONE** meanwhile: if a post cannot wait, delete it in Blotato's calendar.
 - Posts are found by their photo, so posts Hank moved, reworded or copied are found too. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
-- If a label goes just before the slot, the email says **ALREADY PUBLISHED** or **MAY BE PUBLISHED**, for up to a day after it.
+- If a label goes after a post went out, the email says **ALREADY PUBLISHED**, or **MAY BE PUBLISHED** if Blotato gives no clear answer. This works for a day after the post's time, and follows posts Hank moved. A post and its copies are reported separately.
 - If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and Hank gets an email.
 - If a delete fails, the email says **NOT DELETED**: delete that post in Blotato by hand.
 - The photo file stays in Blotato's storage (its API documents no way to remove it) and in the private approvals repository.
@@ -121,18 +123,20 @@ python3.13 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-The tool also reads two checkouts and one file on the Mini. The defaults are in `config.example.json`:
+The tool also reads two checkouts and one file. They must already be on the Mini. Link each one at the path the settings expect:
 
-| Setting | What it is |
-| --- | --- |
-| `acaciaRepo` | A checkout of the Acacia repository, for its marketing facts |
-| `edenRepo` | A checkout of the stays repository, for its photos |
-| `brief` | The reviewed Stay Eden brief |
+| Setting | Path | What it is |
+| --- | --- | --- |
+| `acaciaRepo` | `~/social/acacia` | A checkout of the Acacia repository, for its marketing facts |
+| `edenRepo` | `~/social/stays` | A checkout of the stays repository, for its photos |
+| `brief` | `~/social/stay-brief.md` | The reviewed Stay Eden brief |
+
+For each, type `ln -s `, drag the folder or file from Finder into Terminal, then type the path from the table. For example: `ln -s /Users/me/some-checkout ~/social/acacia`.
 
 Bring the Acacia checkout up to date, then run the tests. They are offline and touch no account:
 
 ```sh
-git -C ~/acacia-roofing-systems fetch origin main
+git -C ~/social/acacia fetch origin main
 .venv/bin/python tools/test.py
 ```
 
@@ -180,7 +184,7 @@ open -e "$data_dir/config.json"
 .venv/bin/python -m social.cli confirm-accounts
 ```
 
-It asks for five names, one at a time. Read each one from the brand's own profile **on the phone**, not from the list in step 5, and type it. The name must match the account behind the ID in `config.json`. A mismatch means the ID is wrong: correct it and run the command again.
+It asks for five names, one at a time. Read each one from the brand's own profile **on the phone**, not from the list in step 5, and type it. The name must match the account behind the ID in `config.json`. A mismatch means the ID is wrong: correct it and run the command again. If two Pages or locations have the same name, it also asks for the ID: read it from that Page's or location's own settings, not from `config.json`.
 
 It ends with **Every account is confirmed.** From then on the Mini posts only where both the ID and the name equal what Hank confirmed. If an account is renamed or replaced, posting there stops with an email until this command is run again.
 
@@ -255,14 +259,16 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.acacia.social
 
 ### Restore the ledger from a backup
 
-An older ledger does not know the posts made after the backup. It could schedule them twice, and it could not withdraw them. So clear them first:
+An older ledger does not know the posts made after the backup, also when it was made while a week was being scheduled. It would schedule them twice, and it could not withdraw them. So compare it with the calendar first:
 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
-2. In Blotato's calendar, delete every waiting post of each week that was approved after the backup was made.
-3. Put the whole `ledger` folder back, photos included.
-4. For each of those weeks run `.venv/bin/python -m social.cli new-preview --week [Monday]`. This kills the old approval code.
-5. Run `remove` again for any photo removed since the backup. If an account changed since, run `confirm-accounts` again.
-6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. Approve the new preview when it arrives.
+2. Put the whole `ledger` folder back, photos included.
+3. Run `.venv/bin/python -m social.cli sweep`. Under **Waiting in Blotato but not in the ledger** it lists the posts the ledger does not know.
+4. In Blotato's calendar, delete every post on that list, except those you made there by hand. Run `sweep` again until only those are left.
+5. Run `remove` again for any photo removed since the backup. If an account changed since, run `confirm-accounts` again. If you ran `new-preview` since, run it again for that week.
+6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
+
+The Mini gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
 
 ## How it behaves
 
@@ -286,7 +292,7 @@ Any change to the Acacia facts file or its claim scanner stops Acacia drafting a
 
 1. Compare the new text with the captions in `social/editorial.py`, and correct any caption it affects.
 2. Put the file's new SHA-256 in `PINS` in `social/sources.py`, through a reviewed pull request.
-3. On the Mini, run `git pull` here and `git -C ~/acacia-roofing-systems fetch origin main`. Then run `.venv/bin/python tools/test.py Facts`.
+3. On the Mini, run `git pull` here and `git -C ~/social/acacia fetch origin main`. Then run `.venv/bin/python tools/test.py Facts`.
 
 ## Tests
 

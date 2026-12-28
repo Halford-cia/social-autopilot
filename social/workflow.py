@@ -136,6 +136,9 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             media = uploads[pixels]
             origin = dict(media=media, project=source.get("project_id"), photo=photo_ref(source))
         for key, platform in ready:
+            if due - clock() < LEAD:  # the upload or an earlier post took too long
+                settle(key, day, "missed")
+                continue
             settle(key, day, "uncertain", **origin)
             try:
                 result = api.post("/posts", post_body(batch, day, platform, media))

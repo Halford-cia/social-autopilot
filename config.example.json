@@ -2,9 +2,9 @@
   "notificationEmail": "<Hank's private email>",
   "approverId": 0,
   "operationsRepo": "<owner>/<private-operations-repo>",
-  "brief": "~/reports/queue-2026-11-07/STR-BRIEF.md",
-  "acaciaRepo": "~/acacia-roofing-systems",
-  "edenRepo": "~/str/abenteuer-stays",
+  "brief": "~/social/stay-brief.md",
+  "acaciaRepo": "~/social/acacia",
+  "edenRepo": "~/social/stays",
   "brands": {
     "acacia": {
       "photoPermissionTag": "Photo OK",

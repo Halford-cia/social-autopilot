@@ -53,10 +53,10 @@ def refresh_repo(repo):
     )
 
 
-def check_remote_blob(path, data):
-    endpoint = "repos/Halford-cia/acacia-roofing-systems/contents/" + path + "?ref=main"
+def check_remote_blob(repo, path, data):
+    endpoint = "repos/{owner}/{repo}/contents/" + path + "?ref=main"  # gh fills in the checkout's own remote
     head = subprocess.check_output(
-        ["gh", "api", endpoint, "--jq", ".sha"], stderr=subprocess.DEVNULL, timeout=30
+        ["gh", "api", endpoint, "--jq", ".sha"], cwd=Path(repo).expanduser(), stderr=subprocess.DEVNULL, timeout=30
     )
     blob = blob_sha(data)
     if head.decode().strip() != blob:
@@ -74,8 +74,8 @@ def check(brand, config, captions=(), *, live=False):
     validate_sources("acacia", facts)
     audit = git_bytes(repo, audit_path)
     if live:
-        check_remote_blob(facts_path, facts)
-        check_remote_blob(audit_path, audit)
+        check_remote_blob(repo, facts_path, facts)
+        check_remote_blob(repo, audit_path, audit)
     validate_sources("audit", audit)
     # Use the pinned upstream scanner verbatim, excluding its website-only test suite.
     code = audit.decode().split("const H132_LINE =", 1)[1].split("function htmlFiles(", 1)[0]

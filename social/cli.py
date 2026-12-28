@@ -6,13 +6,13 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from .api import Blotato, secret
+from .api import Blotato, MissingKey, secret
 from .claude import Claude
 from .issues import Issues
 from .mail import flush
 from .planner import BRANDS, CT, FEEDS, LABELS, plan, render
-from .runtime import Cycle, State, reported_destinations, request_preview, validate_config
-from .sweep import WhichWeek, remove
+from .runtime import TWIN, Cycle, State, read_settings, reported_destinations, request_preview
+from .sweep import Unclear, describe, find_photos, remove, strangers
 from .writing import write_week
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,7 +111,10 @@ def confirm_accounts(cfg, store, api):
                 continue
             dest = reported[platform]
             ref = dest.get("pageId") or dest.get("locationId") or dest["accountId"]
-            if plain(input(f"{feed} ({'handle' if platform == 'instagram' else 'name'}): ")) == plain(dest["name"]):
+            typed = input(f"{feed} ({'handle' if platform == 'instagram' else 'name'}): ")
+            if TWIN in dest["name"]:
+                typed += TWIN + input("  Two have this name. Type the ID from this one's own settings, not from config.json: ")
+            if plain(typed) == plain(dest["name"]):
                 confirmed[platform] = dest
                 print(f"  Confirmed: “{dest['name']}”, ID {ref}")
             else:
@@ -124,39 +127,59 @@ def confirm_accounts(cfg, store, api):
     return 0 if complete else 1
 
 
-def remove_photo(store, api, what, week):
-    try:
-        answer = remove(store, api, now(), what, week)
-    except WhichWeek as exc:
-        print(exc)
+def remove_photo(what, post):
+    """Show what goes, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
+    ledger = DATA / "ledger"
+    with State(ledger) as store:
+        try:
+            photos = find_photos(store.data, what, post)
+        except Unclear as exc:
+            print(f"NOT DONE: nothing was changed. {exc}")
+            return 1
+        print("\n".join(describe(store.data, photos, now())))
+    # The ledger is free while the question waits, so a forgotten window never stops the permission check.
+    if input("Delete every waiting post with this photo, copies too, and never use it again? Type yes: ").strip().lower() != "yes":
+        print("NOT DONE: nothing was changed.")
         return 1
-    except Exception:  # noqa: BLE001 - whatever failed, nothing is confirmed
-        print("NOT CONFIRMED: Blotato did not give a usable answer. Run this again, or delete the posts in its calendar by hand.")
-        return 1
-    if answer is None:
-        print(f"No photo is known for “{what}”. Use a post number from a preview (A4, E2) or a CompanyCam job number.")
-        return 1
-    lines, finished = answer
+    with State(ledger) as store:
+        try:
+            lines, finished = remove(store, Blotato(lambda: secret("BLOTATO_API_KEY")), now(), photos)
+        except MissingKey as exc:
+            print(f"NOT CONFIRMED: {exc}. Until it is, delete the posts in Blotato's calendar by hand.")
+            return 1
+        except Exception:  # noqa: BLE001 - whatever failed, nothing is confirmed
+            print("NOT CONFIRMED: Blotato did not give a usable answer. Run this again, or delete the posts in its "
+                  "calendar by hand.")
+            return 1
     print("\n".join(lines or ["No post with this photo was waiting in Blotato."]))
     if not finished:
         print("NOT CONFIRMED: do what the lines above say in Blotato's calendar, or run this again.")
         return 1
     print("CONFIRMED: no post with this photo is left in Blotato's calendar, and the photo is never used again.")
+    if any("PUBLISHED" in line for line in lines):
+        print("STILL TO DO: the posts marked PUBLISHED are, or may be, public. Remove them on the platform yourself.")
     return 0
 
 
-def check_permissions(cycle, store, cfg):
-    lines, finished = [], False
+def check_permissions(cycle, store):
+    lines, finished, unknown = [], False, []
+    if cycle.problem:
+        cycle.broken_settings()
+        print(f"config.json needs attention: {cycle.problem}\nThe check runs with the label “{cycle.label}”.")
     try:
         lines, finished = cycle.permissions(manual=True)
+        unknown = strangers(store, cycle.api)
     except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
+        finished = False
         print(f"The check stopped ({type(exc).__name__}).")
     print("\n".join(lines or ["No post was deleted."]))
+    if unknown:
+        print("\n".join(["Waiting in Blotato but not in the ledger, so the Mini cannot withdraw them:", *unknown]))
     print("Finished: every job behind a waiting Acacia photo was checked." if finished else
           "NOT FINISHED: some posts could not be checked or removed. This command does not repeat by itself: run it "
           "again, or delete the posts in Blotato's calendar by hand.")
     try:
-        flush(store, cfg["notificationEmail"])
+        flush(store, cycle.mailbox)
     except Exception:  # noqa: BLE001 - the ledger keeps the email
         print("The email could not be sent. It waits for the next cycle.")
     return 0 if finished else 1
@@ -188,8 +211,8 @@ def arguments():
         subs.add_parser(name, help=text).add_argument("--config", type=Path, default=CONFIG)
     subs.add_parser("accounts", help="read connected destination IDs for setup")
     out = subs.add_parser("remove", help="delete a photo's posts from Blotato's calendar now")
-    out.add_argument("what", help="a post number from the preview (A4, E2) or a CompanyCam job number")
-    out.add_argument("--week", type=date.fromisoformat, help="the Monday of the week, if the number is in two")
+    out.add_argument("what", help="a CompanyCam job number, or the code of a preview")
+    out.add_argument("post", nargs="?", help="with a code: the post number in that preview (A4, E2)")
     again = subs.add_parser("new-preview", help="replace a week's preview with a new one")
     again.add_argument("--week", type=date.fromisoformat, help="the Monday of the week (default: the latest)")
     return parser.parse_args()
@@ -202,26 +225,27 @@ def run(args):
     if args.command == "accounts":
         accounts()
         return 0
-    if args.command in ("remove", "new-preview"):
-        week = args.week and args.week.isoformat()
+    if args.command == "remove":
+        return remove_photo(args.what, args.post)
+    if args.command == "new-preview":
         with State(DATA / "ledger") as store:
-            if args.command == "remove":
-                return remove_photo(store, Blotato(secret("BLOTATO_API_KEY")), args.what, week)
-            week = request_preview(store, now().date(), week)
+            week = request_preview(store, now().date(), args.week and args.week.isoformat())
         print(f"The preview for the week of {week} is replaced. The new one comes by email after the next cycle. If "
               "the Mini is paused, resume it first." if week else "There is no preview of a coming week to replace.")
         return 0 if week else 1
-    cfg = json.loads(args.config.expanduser().read_text())
-    validate_config(cfg)
+    cfg, problem = read_settings(args.config)
+    api = Blotato(lambda: secret("BLOTATO_API_KEY"))
     with State(DATA / "ledger") as store:
         if args.command == "confirm-accounts":
-            return confirm_accounts(cfg, store, Blotato(secret("BLOTATO_API_KEY")))
-        cycle = Cycle(
-            cfg, store, Blotato(secret("BLOTATO_API_KEY")), lambda: approvals_repo(cfg), Claude(cfg["claude"], store)
-        )
+            if problem:
+                print(f"NOT DONE: config.json needs attention: {problem}")
+                return 1
+            return confirm_accounts(cfg, store, api)
+        writer = None if problem else Claude(cfg["claude"], store)
+        cycle = Cycle(cfg, store, api, lambda: approvals_repo(cfg), writer, problem=problem)
         if args.command == "tick":
             return 0 if cycle.run() else 1
-        return check_permissions(cycle, store, cfg)
+        return check_permissions(cycle, store)
 
 
 if __name__ == "__main__":

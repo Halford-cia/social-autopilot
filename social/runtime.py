@@ -9,12 +9,12 @@ from collections import Counter
 from datetime import date, datetime, time, timedelta
 from urllib.parse import quote
 
-from .api import pages, request, secret
+from .api import MissingKey, pages, request, secret
 from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, queue_email, valid_address
 from .media import companycam, media_picker, photo_ref, project_permission, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, captions, has_posts, identity, last_slot, plan, render
+from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, plan, render
 from .sources import check, refresh_repo
 from .sweep import sweep
 from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, schedule
@@ -22,11 +22,12 @@ from .writing import write_week
 
 LEDGER = {
     "drafts": {},  # brand/week: captions, then the batch
-    "previews": [],  # one per issue: week, brands, code, exact body, state
+    "previews": [],  # one per issue: week, brands, code, exact body, state, the photo under each post number
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
     "uploads": {},  # brand/date/photo fingerprint: the photo's Blotato address
     "accounts": {},  # brand: {platform: the IDs and name Hank confirmed}
     "removed": [],  # photos Hank took out for good
+    "settings": {},  # the last good label and mailbox: a broken config.json never stops a withdrawal
     "redraft": [],  # weeks Hank asked a new preview for
     "outbox": [],
     "mailed": {},
@@ -103,6 +104,34 @@ def permission_tag(cfg):
     return cfg["brands"]["acacia"].get("photoPermissionTag", "Photo OK")
 
 
+def read_settings(file):
+    """(settings, None), or (whatever could be read, what is wrong with it)."""
+    cfg = {}
+    try:
+        cfg = json.loads(file.expanduser().read_text())
+        validate_config(cfg)
+    except Exception as exc:  # noqa: BLE001 - these texts name settings and never quote a value
+        return cfg if isinstance(cfg, dict) else {}, f"{type(exc).__name__}: {exc}"
+    return cfg, None
+
+
+def withdrawal_settings(cfg, saved):
+    """(label, mailbox): all that taking a post down needs. Each falls back to the last good one."""
+    try:
+        label = permission_tag(cfg)
+    except (AttributeError, KeyError, TypeError):
+        label = None
+    if not isinstance(label, str) or not label.strip():
+        label = saved.get("label", "Photo OK")
+    mailbox = cfg.get("notificationEmail")
+    if not valid_address(mailbox):
+        mailbox = saved.get("mailbox")
+    return label, mailbox
+
+
+TWIN = " · ID "
+
+
 def reported_destinations(brand, cfg, api):
     """({platform: configured IDs plus the name Blotato reports}, [(platform, problem)]).
 
@@ -129,6 +158,8 @@ def reported_destinations(brand, cfg, api):
                 problems.append((platform, "not connected"))
                 continue
             name = str(match[0].get("name") or "").strip()
+            if name and sum(str(s.get("name") or "").strip().casefold() == name.casefold() for s in subs) > 1:
+                name += TWIN + want.split("/")[-1]  # the name alone cannot tell them apart
         if not name:
             problems.append((platform, "reported without a name"))
         elif other in name.casefold():
@@ -152,7 +183,12 @@ def check_destinations(brand, cfg, api, confirmed):
     return resolved, problems
 
 
-NEW_PREVIEW = ".venv/bin/python -m social.cli new-preview"
+CLI = ".venv/bin/python -m social.cli"
+
+
+def in_week(key, week):
+    """Whether a ledger row's slot is in the week that starts on this Monday."""
+    return week <= key.split("/")[1] < (date.fromisoformat(week) + timedelta(days=7)).isoformat()
 
 
 def request_preview(store, today, week=None):
@@ -170,9 +206,8 @@ def request_preview(store, today, week=None):
     for preview in data["previews"]:
         if preview["week"] == week:
             preview["state"] = "replaced"
-    end = (date.fromisoformat(week) + timedelta(days=7)).isoformat()
     for key, row in list(data["posts"].items()):
-        if week <= key.split("/")[1] < end and row["status"] in ("held", "refused", "dropped", "missed"):
+        if in_week(key, week) and row["status"] in ("held", "refused", "dropped", "missed"):
             del data["posts"][key]
     for brand in BRANDS:
         data["drafts"].pop(f"{brand}/{week}", None)
@@ -185,18 +220,29 @@ NOT_SCHEDULED = {
     "dropped": "left out by you",
     "missed": "its time had passed, or was under 5 minutes away",
     "uncertain": "UNKNOWN: look for it in Blotato's calendar before making it by hand",
+    "withdrawn": "its photo was withdrawn",
+}
+EARLIER = {
+    "uncertain": NOT_SCHEDULED["uncertain"],
+    "scheduled": "already scheduled in Blotato",
+    "published": "already published",
+    "withdrawn": NOT_SCHEDULED["withdrawn"],
 }
 
 
 class Cycle:
     """Every step runs on its own: one that fails emails Hank once a day and leaves the others running."""
 
-    def __init__(self, cfg, store, api, issues=None, writer=None, clock=lambda: datetime.now(CT)):
+    def __init__(self, cfg, store, api, issues=None, writer=None, clock=lambda: datetime.now(CT), problem=None):
         self.cfg, self.store, self.api, self.writer, self.clock = cfg, store, api, writer, clock
         self.open_issues = issues  # called on first use, after the permission sweep
         self.issues = None
         self.failed = False
         self.found, self.fetched = {}, False
+        self.problem = problem  # what is wrong with config.json: then only withdrawals run
+        self.label, self.mailbox = withdrawal_settings(cfg, store.data["settings"])
+        if not problem:
+            store.data["settings"] = dict(label=self.label, mailbox=self.mailbox)
 
     @property
     def today(self):
@@ -204,6 +250,24 @@ class Cycle:
 
     def run(self):
         self.step("permission sweep", self.permissions)
+        if self.problem:
+            self.broken_settings()
+        else:
+            self.everything_else()
+        flush(self.store, self.mailbox)
+        return not self.failed
+
+    def broken_settings(self):
+        self.failed = True
+        self.tell(
+            "Social · config.json needs attention",
+            f"The Mini cannot use its settings: {self.problem}\n\nNothing is drafted, approved or scheduled until "
+            f"config.json is corrected. Photo permission is still checked every 15 minutes, with the label "
+            f"“{self.label}”, and `remove` still works.",
+            once=f"{self.today}/settings/{self.problem}",
+        )
+
+    def everything_else(self):
         self.step("approvals repository", self.connect)
         if self.issues:
             self.step("approvals", self.approvals)
@@ -211,8 +275,6 @@ class Cycle:
         for brand in BRANDS:
             self.step(f"{BRANDS[brand]} inbox", self.inbox, brand)
         self.step("photo cleanup", self.purge)
-        flush(self.store, self.cfg["notificationEmail"])
-        return not self.failed
 
     def connect(self):
         self.issues = self.open_issues()
@@ -223,6 +285,7 @@ class Cycle:
         except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
             self.failed = True
             status = f", HTTP {exc.status}" if getattr(exc, "status", 0) else ""
+            status += f": {exc}" if isinstance(exc, MissingKey) else ""
             self.tell(
                 f"Social · {name} needs attention",
                 f"The {name} step stopped ({type(exc).__name__}{status}). The Mini tries again every 15 minutes. "
@@ -257,16 +320,16 @@ class Cycle:
         def permitted(job):
             if not reader:
                 reader.append(companycam(secret("COMPANYCAM_API_KEY"), request)[1])
-            return project_permission(reader[0], job, permission_tag(self.cfg))
+            return project_permission(reader[0], job, self.label)
 
         lines, finished = sweep(self.store, self.api, self.clock(), permitted)
-        if lines:
-            seen = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+        mailed = self.store.data["mailed"]
+        if any(f"{today}/{line}" not in mailed for line in lines):
+            mailed.update({f"{today}/{line}": True for line in lines})
             self.tell(
                 "Social · posts with a withdrawn photo",
-                f"The CompanyCam job no longer carries the “{permission_tag(self.cfg)}” label, or you removed the "
+                f"The CompanyCam job no longer carries the “{self.label}” label, or you removed the "
                 "photo:\n\n" + "\n".join(lines),
-                once=f"{today}/sweep/{seen}",
             )
         self.store.save()
         if finished or manual:  # a manual check reports in the terminal: it does not repeat by itself
@@ -287,7 +350,7 @@ class Cycle:
         try:
             if source["kind"] == "companycam":
                 verdict = recheck_company(
-                    source, secret("COMPANYCAM_API_KEY"), permission_tag=permission_tag(self.cfg)
+                    source, secret("COMPANYCAM_API_KEY"), permission_tag=self.label
                 )
             else:
                 if not self.fetched:
@@ -353,7 +416,7 @@ class Cycle:
             why + " Nothing more from it will be scheduled. It can never be used again, even if it is reopened.\n\n"
             + (f"{sent} of its posts are already in Blotato, or may be, and stay there. Delete them in its calendar if they "
                "must not go out.\n\n" if sent else "")
-            + f"For a new preview of that week, run this on the Mini:\n{NEW_PREVIEW} --week {preview['week']}",
+            + f"For a new preview of that week, run this on the Mini:\n{CLI} new-preview --week {preview['week']}",
             once=f"{preview['code']}/cancelled",
         )
 
@@ -378,27 +441,52 @@ class Cycle:
             preview.update(state="approved", dropped=sorted(map(list, dropped)))
             self.store.save()
 
+    def earlier(self, week, own=()):
+        """What earlier previews of this week already did, unknown outcomes first."""
+        groups = {}
+        for key, row in self.store.data["posts"].items():
+            if in_week(key, week) and key not in own and row["status"] in EARLIER:
+                brand, day, platform = key.split("/")
+                post = (list(EARLIER).index(row["status"]), brand, day)
+                groups.setdefault(post, (row, set()))[1].add(platform)
+        lines = []
+        for (_, brand, day), (row, feeds) in sorted(groups.items(), key=lambda item: item[0]):
+            when = datetime.fromisoformat(row["due"])
+            number = f"{PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
+            names = ", ".join(LABELS[p] for p in FEEDS[brand] if p in feeds)
+            lines.append(f"{number} · {when:%a %b %d, %I:%M %p} CT · {names} · {EARLIER[row['status']]}")
+        return lines
+
     def hand_over(self, preview):
         batches = self.batches(preview)
         done = [self.step(f"{BRANDS[b['brand']]} scheduling", self.hand_over_brand, preview, b) for b in batches]
         if not all(done):
             return
         preview["state"] = "done"
-        lines = []
+        lines, own = [], set()
         for batch in batches:
             count = 0
             for day in batch["days"]:
                 for platform in day["platforms"]:
-                    row = self.store.data["posts"][f"{batch['brand']}/{day['time'][:10]}/{platform}"]
+                    key = f"{batch['brand']}/{day['time'][:10]}/{platform}"
+                    own.add(key)
+                    row = self.store.data["posts"][key]
                     if row["status"] == "scheduled":
                         count += 1
                     else:
                         why = row.get("reason") or NOT_SCHEDULED.get(row["status"], row["status"])
                         lines.append(f"Not scheduled: {day['id']} · {LABELS[platform]} · {why}")
             lines.append(f"{BRANDS[batch['brand']]}: {count} posts are scheduled in Blotato.")
+        if earlier := self.earlier(preview["week"], own):
+            lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
+        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com"]
+        if preview["photos"]:
+            number = min(preview["photos"])
+            lines.append(f"To take out a photo, for example {number}, run this on the Mini: "
+                         f"{CLI} remove {preview['code']} {number}")
         self.tell(
             f"Social · week of {preview['week']} is in Blotato",
-            "\n".join(lines) + "\n\nEdit or delete them in Blotato's calendar: https://my.blotato.com",
+            "\n".join(lines),
             once=f"{preview['code']}/done",
         )
 
@@ -478,14 +566,20 @@ class Cycle:
         if len(empty) == len(BRANDS):
             self.tell(
                 f"Social · nothing left to approve for the week of {week}",
-                "Every post of that week is already in Blotato, or its time has passed.",
+                "Every post of that week was already handled, or its time has passed.\n\n"
+                + "\n".join(self.earlier(week)),
                 once=f"{identity([drafts[f'{b}/{week}']['batch'] for b in empty])}/empty",
             )
         # One preview for both brands. If one brand cannot be drafted, the other stops waiting at 6 PM.
         waits = len(ready) < len(BRANDS) and self.today.weekday() == 6 and self.clock().astimezone(CT).hour < 18
         if fresh and not waits:
             batches = [drafts[f"{b}/{week}"]["batch"] for b in fresh]
-            preview = dict(week=week, brands=fresh, code=identity(batches), body=render(batches), state="open")
+            preview = dict(week=week, brands=fresh, code=identity(batches), state="open",
+                           body=render(batches, self.earlier(week)))
+            preview["photos"] = {
+                day["id"]: dict(photo=photo_ref(source), project=source.get("project_id"))
+                for batch in batches for day in batch["days"] if day["photo"] for source in [day["photo"]["source"]]
+            }
             # Saved before it is opened: a crash in between finds the same issue again by its title.
             self.store.data["previews"].append(preview)
             self.store.save()
@@ -569,5 +663,5 @@ class Cycle:
     # Inbox
 
     def inbox(self, brand):
-        process_inbox(brand, self.destinations(brand), self.store, self.clock(), self.api, self.cfg["notificationEmail"])
+        process_inbox(brand, self.destinations(brand), self.store, self.clock(), self.api, self.mailbox)
 

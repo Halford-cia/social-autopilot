@@ -191,7 +191,7 @@ class Setup(Case):
         ):
             api.return_value.get.return_value = {"items": []}
             self.assertEqual(cli.main(), 0)
-        api.return_value.get.assert_called_once_with("/schedules")
+        self.assertEqual({c.args for c in api.return_value.get.call_args_list}, {("/schedules",)})
 
     def test_demo_is_offline(self):
         out = cli.demo(WEEK)

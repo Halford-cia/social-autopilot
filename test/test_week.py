@@ -110,6 +110,7 @@ class Approval(Mini):
         self.assertEqual(set(self.statuses().values()), {"scheduled"})
         self.assertEqual(self.data["previews"][0]["state"], "done")
         self.assertIn("Acacia Roofing: 21 posts", self.mail[-1][2])
+        self.assertIn(f"remove {self.code()} A1", self.mail[-1][2])
 
     def test_approval_is_used_once(self):
         self.approved()
@@ -373,4 +374,6 @@ class Email(Mini):
 
     def test_ledger_holds_no_photo_or_address(self):
         self.approved()
+        # Only Hank's own mailbox, so that a broken config.json can still be reported.
+        self.assertEqual(self.data.pop("settings"), {"label": "Photo OK", "mailbox": "operator@example.invalid"})
         self.assertNotIn("operator@example.invalid", json.dumps(self.data))

@@ -93,8 +93,9 @@ def destination_line(batch, platform):
     return f"- {LABELS[platform]}: “{shown['name']}”" + (f" ({ref[0]} `{shown[ref[1]]}`)" if ref else "")
 
 
-def render(batches):
-    """One issue body: every post of the week, for every brand drafted, with its exact captions."""
+def render(batches, earlier=()):
+    """One issue body: every post of the week, for every brand drafted, with its exact captions.
+    earlier: lines about this week's posts that an earlier preview already handled."""
     token = identity(batches)
     posts = [day for batch in batches for day in batch["days"] if day["platforms"]]
     first, last = posts[len(posts) // 4]["id"], posts[-(len(posts) // 4) - 1]
@@ -103,8 +104,11 @@ def render(batches):
     lines = [
         f"## Week of {batches[0]['week']}",
         "",
-        "Nothing is in Blotato yet. Approve once and every post below is scheduled there. After that, "
-        "edit or delete posts in Blotato’s calendar.",
+        "**An earlier preview already handled posts of this week.** They are not part of this approval:"
+        if earlier else "Nothing of this week is in Blotato yet.",
+        "",
+        *([f"- {line}" for line in earlier] + [""] if earlier else []),
+        "Approve once and every post below is scheduled in Blotato. After that, edit or delete posts in its calendar.",
         "",
         "To approve the week, comment this line:",
         "",
