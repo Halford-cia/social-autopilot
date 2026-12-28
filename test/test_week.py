@@ -112,13 +112,15 @@ class Approval(Mini):
         self.assertIn("Acacia Roofing: 21 posts", self.mail[-1][2])
         self.assertIn(f"remove {self.code()} A1", self.mail[-1][2])
 
-    def test_approval_is_used_once(self):
+    def test_approval_is_used_once_but_a_later_drop_still_takes_posts_out(self):
         self.approved()
-        self.comment("/approve " + self.code() + " drop A1")
-        for hours in (1, 30, 60):
+        self.comment("/approve " + self.code() + " drop A1 E2-fb")
+        for hours in (1, 2, 30, 60):
             self.tick(SUNDAY + timedelta(hours=hours))
-        self.assertEqual(len(self.web.sent), 35)
-        self.assertEqual(len(self.web.schedules), 35)
+        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (35, 31))
+        self.assertEqual(set(self.statuses("acacia/2026-11-30").values()), {"dropped"})
+        about = [m[2] for m in self.mail if "posts you left out" in m[1]]
+        self.assertEqual((len(about), about[0].count("Deleted: ")), (1, 4))
 
     def test_a_dropped_post_is_never_scheduled_or_uploaded(self):
         self.approved(" drop A3, e5-FB  A6-gbp")

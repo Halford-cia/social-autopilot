@@ -9,7 +9,7 @@ The Mini does only what Blotato cannot:
 1. Pick and screen photos, and write captions from reviewed facts.
 2. Show Hank the whole week in one private preview.
 3. After approval, check each Acacia photo's permission again, upload it and schedule the posts.
-4. Every 15 minutes, delete scheduled Acacia posts whose job lost its **Photo OK** label, and email Hank.
+4. Every 15 minutes, check each scheduled Acacia photo in CompanyCam. If its job lost the **Photo OK** label, or the photo was moved, changed or deleted, delete its posts and email Hank.
 5. Email Hank each new Instagram and Facebook comment or DM.
 
 ## Commands
@@ -18,7 +18,7 @@ Run these on the Mini, in `~/social/social-autopilot`. Each starts with `.venv/b
 
 | Command | What it does |
 | --- | --- |
-| `remove 12345` | Takes out every photo the Mini knows from CompanyCam job 12345: shows the posts, asks once, deletes them from Blotato's calendar, confirms it, and never uses the photos again |
+| `remove 12345` | Takes out every photo the Mini knows from CompanyCam job 12345, also one that was moved there later: shows the posts, asks once, deletes them from Blotato's calendar, confirms it, and never uses the photos again |
 | `remove 1a2b3c4d5e6f A4` | The same for one photo: the one at A4 in the preview with that code |
 | `new-preview` | Replaces a week's preview with a new one under a new code |
 | `sweep` | Checks every waiting Acacia photo's permission once, now |
@@ -45,8 +45,9 @@ An email with a link arrives when the preview is ready. It is a GitHub issue in 
 The Mini reads the issue every 15 minutes. It then emails what was scheduled, and what was not and why.
 
 - Before the approval the Mini only reads from Blotato (accounts, calendar, inbox). No caption, photo or post goes there. The screened preview photos are stored in the private approvals repository.
-- An approval is used once. After that, change posts in Blotato's calendar.
-- Only a new, unedited comment from Hank's account counts, and the latest `/approve` line decides. If a line cannot be read, nothing is scheduled and an email says why.
+- **To correct an approval, comment a new `/approve` line.** The Mini reads the latest line again in every cycle, for the posts it has not sent yet. An approved post is sent once, at the next cycle, unless posting is on hold. After that, change its words or time in Blotato's calendar.
+- **A post you leave out in any `/approve` line stays out,** also if a later line does not name it. If it was already in Blotato, the Mini deletes it there and emails you. This works until the week's last post, as long as the issue is open. To get a post back, ask for a [new preview](#get-a-new-preview).
+- Only a new, unedited comment from Hank's account counts, and the latest `/approve` line decides. If it cannot be read or was deleted, nothing more is scheduled and an email says why.
 - **Closing the issue or editing its text cancels the preview for good.** Reopening it does nothing. So leave it open until the email says the week is in Blotato. If it is closed while some posts still wait, those are not scheduled. Posts already in Blotato stay there, and the email says how many.
 - A late approval schedules only the posts still at least 5 minutes away.
 - If one brand cannot be drafted, the other brand's preview opens alone at 6 PM on Sunday. The late brand gets its own preview if it is ready by Monday.
@@ -73,13 +74,17 @@ When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as
 
 To take out one photo, use the code of the preview it was in, and its number there: `remove 1a2b3c4d5e6f A4`. The code is at the end of the preview's title and in the email that says the week is in Blotato. It keeps its meaning after a new preview, although it can no longer approve anything. The same number can be another photo in another preview, so `remove A4` alone is refused as soon as it could mean two photos, and the choices are listed. Stay Eden photos work the same way (`remove 1a2b3c4d5e6f E2`).
 
+By job number, `remove` finds the photos that were approved under that job and those filed there now. If CompanyCam does not answer, it takes out the ones it knows and says **NOT CONFIRMED**.
+
 `remove` blocks the photos the Mini has already used or drafted, not the whole job. Only removing the label keeps the job's other photos out.
 
 Taking posts down needs only the ledger and the Blotato and CompanyCam keys. No setting has a hidden default. If one is missing, blank, misspelled or wrong, drafting and scheduling stop and an email names it. Until it is corrected, the permission check goes on with the last good label, whatever `config.json` says.
 
-The label is checked three times:
+Permission belongs to the photo, wherever it is filed now. A photo that was moved to another job, changed, retagged, deleted or not found since the approval counts as withdrawn, even if its new job has the label. It needs a new preview.
 
-| When | If the label is missing |
+This is checked three times:
+
+| When | If the label is missing, or the photo changed |
 | --- | --- |
 | Before a photo is downloaded for the preview | The photo is skipped |
 | After approval, right before the upload | The photo is not uploaded and its posts are not scheduled |
@@ -89,7 +94,7 @@ The label is checked three times:
 - Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
 - If a label goes after a post went out, the email says **ALREADY PUBLISHED**, or **MAY BE PUBLISHED** if Blotato gives no clear answer. This works for a day after the post's time. `remove` names them at any later time. A post and each of its copies are listed separately, with the approved day and the date and time Blotato last showed.
 - The calendar is read every 15 minutes. A copy that is made and published between two checks, or moved forward and published between them, is not noticed.
-- If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and Hank gets an email.
+- If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and an email names each photo to check.
 - If a delete fails, the email says **NOT DELETED**: delete that post in Blotato by hand.
 - The photo file stays in Blotato's storage (its API documents no way to remove it) and in the private approvals repository.
 
@@ -245,7 +250,7 @@ launchctl bootstrap "gui/$(id -u)" "$agent_plist"
 launchctl print "gui/$(id -u)/com.acacia.social-autopilot"
 ```
 
-If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`.
+If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`, or until none of them waits any more. You can approve the week meanwhile, and correct the approval with a new `/approve` line.
 
 Setup is done when the preview email arrives and its photos open on Hank's phone. The first draft can take a while, because every photo is screened. If macOS asks for Keychain or Mail access, allow it. The Mini waits a minute for that at most, and tries again at the next cycle. The Mini user must stay signed in.
 
@@ -273,8 +278,8 @@ An older ledger does not know the posts made after the backup. The Mini notices 
 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
 2. Put the whole `ledger` folder back, photos included.
-3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time.
-4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. It is finished when it says **COMPARED**.
+3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time. It also reads what was published since, so that nothing goes out a second time.
+4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it: before you answer, leave its slot out on the preview (`drop A2-gbp`). Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
 5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 

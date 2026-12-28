@@ -11,22 +11,22 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-from .api import MissingKey, pages, request, secret
+from .api import MissingKey, pages, secret
 from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, queue_email, valid_address
-from .media import companycam, media_picker, photo_ref, project_permission, recheck_company, recheck_repo
+from .media import media_picker, photo_ref, recheck_company, recheck_repo
 from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
-from .sweep import observe, strangers, sweep, waiting
-from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, schedule
+from .sweep import OPEN, end_hold, listed, observe, strangers, sweep, take_back, waiting
+from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, left_out, schedule
 from .writing import write_week
 
 LEDGER = {
     "drafts": {},  # brand/week: captions, then the batch
     "previews": [],  # one per issue: week, brands, code, exact body, state, the photo under each post number
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
-    "uploads": {},  # brand/date/photo fingerprint: the photo's Blotato address
+    "uploads": {},  # brand/date/approved photo: its Blotato address
     "calendar": {},  # Blotato's schedule ID: feed and last seen time of every post with one of our photos
     "compare": False,  # the ledger may be a restored backup: nothing is posted until the calendar was compared
     "removed": [],  # photos Hank took out for good
@@ -228,6 +228,7 @@ def request_preview(store, today, week=None):
 
 NOT_SCHEDULED = {
     "dropped": "left out by you",
+    "published": "already published",
     "missed": "its time had passed, or was under 5 minutes away",
     "uncertain": "UNKNOWN: look for it in Blotato's calendar before making it by hand",
     "withdrawn": "its photo was withdrawn",
@@ -318,13 +319,14 @@ class Cycle:
             self.tell(
                 "Social · nothing is posted until you compare the calendar",
                 "The ledger is new or came from a backup, and these posts wait in Blotato without being in it:\n\n"
-                + "\n".join(found) + "\n\nDelete the ones the Mini made in Blotato's calendar: it makes them again if "
-                f"their week is approved. To keep the rest, run this on the Mini:\n{CLI} compare",
+                + "\n".join(listed(self.store.data, found)) + "\n\nDelete the ones the Mini made in Blotato's calendar: it "
+                f"makes them again if their week is approved. To keep the rest, run this on the Mini:\n{CLI} compare\n\n"
+                "The hold also ends by itself once none of them waits any more. Until it ends nothing is posted, and a "
+                "new /approve comment on the preview still replaces the one before.",
                 once=f"{self.today}/compare",
             )
             return
-        self.store.data["compare"] = False
-        self.store.save()
+        end_hold(self.store, self.api, self.clock())
 
     def destinations(self, brand):
         if brand not in self.found:
@@ -343,23 +345,35 @@ class Cycle:
 
     def permissions(self, *, manual=False):
         """Every cycle, for every photo still in the calendar. Returns (lines, finished)."""
-        today, reader = self.today.isoformat(), []
+        data, today, keys = self.store.data, self.today.isoformat(), []
 
-        def permitted(job):
+        def permitted(row):
             if not self.label:
                 return "retry"
-            if not reader:
-                reader.append(companycam(secret("COMPANYCAM_API_KEY"), request)[1])
-            return project_permission(reader[0], job, self.label)
+            if not keys:
+                keys.append(secret("COMPANYCAM_API_KEY"))
+            source = dict(kind="companycam", id=row["photo"].split("/")[1], project_id=row["project"],
+                          version=row.get("version"))
+            try:
+                return recheck_company(source, keys[0], permission_tag=self.label)
+            except Exception:  # noqa: BLE001 - one unusable answer never stops the check of the other photos
+                return "retry"
 
-        lines, finished = sweep(self.store, self.api, self.clock(), permitted)
-        mailed = self.store.data["mailed"]
-        if any(f"{today}/{line}" not in mailed for line in lines):
-            mailed.update({f"{today}/{line}": True for line in lines})
+        before = json.dumps([data["posts"], data["calendar"]])
+        try:
+            lines, finished = sweep(self.store, self.api, self.clock(), permitted)
+        except BaseException:
+            # Nothing may count as told while the email that tells it does not exist.
+            data["posts"], data["calendar"] = json.loads(before)
+            raise
+        mailed, unchecked = data["mailed"], [line for line in lines if line.startswith("NOT CHECKED")]
+        news = [line for line in lines if line not in unchecked]
+        if any(f"{today}/{line}" not in mailed for line in news):
+            mailed.update({f"{today}/{line}": True for line in news})
             self.tell(
                 "Social · posts with a withdrawn photo",
-                f"The CompanyCam job no longer carries the “{self.label}” label, or you removed the "
-                "photo:\n\n" + "\n".join(lines),
+                f"The CompanyCam job no longer carries the “{self.label}” label, or the photo was moved to another job, "
+                "changed or deleted in CompanyCam after you approved it, or you removed it:\n\n" + "\n".join(news),
             )
         self.store.save()
         if finished or manual:  # a manual check reports in the terminal: it does not repeat by itself
@@ -368,8 +382,9 @@ class Cycle:
         self.tell(
             "Acacia · photo permission sweep is not finished",
             "The Mini could not confirm every job's permission or remove every withdrawn post. It tries again every "
-            "15 minutes. If the next post must not go out, delete it in Blotato's calendar.",
-            once=f"{today}/sweep",
+            "15 minutes. If the next post must not go out, delete it in Blotato's calendar."
+            + ("\n\nCheck these photos in CompanyCam yourself:\n\n" + "\n".join(unchecked) if unchecked else ""),
+            once="/".join([today, "sweep", *unchecked]),
         )
         return lines, finished
 
@@ -405,21 +420,24 @@ class Cycle:
 
     def approvals(self):
         for preview in self.store.data["previews"]:
-            if preview["state"] in ("open", "approved"):
+            if preview["state"] in ("open", "approved", "done"):
                 self.step("approval", self.read_approval, preview)
             if preview["state"] in ("cancelled", "replaced") and "issue" in preview and "shut" not in preview:
                 self.step("approval", self.shut, preview)
 
     def read_approval(self, preview):
-        """One look at the issue per cycle, also while approved posts still wait. A failed look raises
-        and is tried again; a closed or edited issue ends the preview for good."""
+        """One look at the issue per cycle until the week is over: a post can be left out at any time.
+        A failed look raises and is tried again; a closed or edited issue ends the preview for good."""
         batches = self.batches(preview)
         if max(map(last_slot, batches)) < self.clock():
             if preview["state"] == "approved":
                 self.hand_over(preview)  # reports what was missed
-            else:
+            elif preview["state"] == "open":
                 preview["state"] = "expired"
                 self.store.save()
+            return
+        if preview["state"] == "done":
+            self.read_comments(preview, batches, self.issues.read(preview["issue"])[1])
             return
         if identity(batches) != preview["code"]:
             self.cancel(preview, "The tool was updated and its wording is no longer what the preview shows.")
@@ -429,9 +447,7 @@ class Cycle:
         if body != preview["body"]:
             self.cancel(preview, "Its GitHub issue was closed or edited.")
             return
-        if preview["state"] == "open":
-            self.read_comments(preview, batches, comments)
-        if preview["state"] == "approved":
+        if self.read_comments(preview, batches, comments):
             self.hand_over(preview)
 
     def cancel(self, preview, why):
@@ -456,19 +472,43 @@ class Cycle:
         self.store.save()
 
     def read_comments(self, preview, batches, comments):
+        """Whether the latest line approves now. It is read again in every cycle, so nothing is final while
+        posts wait. What any line leaves out stays out, also if another line replaces it."""
+        owner = self.cfg["approverId"]
+        dropped = {tuple(d) for d in preview.get("dropped", [])} | left_out(comments, owner, batches)
+        preview["dropped"] = sorted(map(list, dropped))
+        self.store.save()
+        self.take_back(preview, batches, dropped)
         try:
-            dropped = approval(comments, self.cfg["approverId"], preview["code"], batches)
+            approved = approval(comments, owner, preview["code"], batches) is not None
+            if not approved and preview["state"] == "approved":
+                raise BadApproval("the comment is gone")
         except BadApproval as exc:
-            line = approve_lines(comments, self.cfg["approverId"])[-1]
-            seen = hashlib.sha256(f"{line['body']}/{line.get('edited')}/{line.get('createdAt')}".encode()).hexdigest()
+            line = (approve_lines(comments, owner) or [{}])[-1]
+            seen = hashlib.sha256(f"{line.get('body')}/{line.get('edited')}/{line.get('createdAt')}".encode()).hexdigest()
             self.tell(
                 f"Social · your approval for {preview['week']} was not used",
-                f"Nothing was scheduled: {exc}. Comment again on the preview with a new line.",
+                f"Nothing more is scheduled from it: {exc}. Comment again on the preview with a new line.",
                 once=f"{preview['code']}/{seen[:16]}",
             )
-            return
-        if dropped is not None:
-            preview.update(state="approved", dropped=sorted(map(list, dropped)))
+            return False
+        if approved and preview["state"] == "open":
+            preview["state"] = "approved"
+            self.store.save()
+        return approved
+
+    def take_back(self, preview, batches, dropped):
+        """Posts Hank left out after they were sent come out of Blotato's calendar again."""
+        keys = [f"{b['brand']}/{day['time'][:10]}/{p}" for b in batches for day in b["days"] for p in day["platforms"]
+                if (day["id"], p) in dropped]
+        keys = [key for key in keys if self.store.data["posts"].get(key, {}).get("status") in OPEN]
+        if keys:
+            lines = take_back(self.store, self.api, self.clock(), keys)
+            self.tell(
+                f"Social · posts you left out of {preview['week']}",
+                "They were already in Blotato when your comment was read:\n\n" + "\n".join(lines),
+                once="/".join([preview["code"], *lines]),
+            )
             self.store.save()
 
     def earlier(self, week, own=()):
@@ -510,7 +550,8 @@ class Cycle:
             lines.append(f"{BRANDS[batch['brand']]}: {count} posts are scheduled in Blotato.")
         if earlier := self.earlier(preview["week"], own):
             lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
-        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com"]
+        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com",
+                  "A new /approve comment on the preview can still leave posts out, but brings none back."]
         if preview["photos"]:
             number = min(preview["photos"])
             lines.append(f"To take out a photo, for example {number}, run this on the Mini: "

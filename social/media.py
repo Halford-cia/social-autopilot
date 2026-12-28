@@ -332,16 +332,20 @@ def company_photos(key, fetch=request, *, permission_tag):
 
 
 def recheck_company(source, key, fetch=request, *, permission_tag):
-    """After approval and before the upload, verify the photo and fresh permission on the same job.
+    """Is this photo still the approved one, still filed under the approved job, and is that job still labeled?
 
-    "held" means withdrawn or changed (a replacement needs a new preview). "retry" means
-    CompanyCam could not answer now; nothing is submitted this cycle.
+    Asked before the upload and in every cycle while a post with it waits. "held" means withdrawn, moved to
+    another job, changed or not found: only a new preview can use it again. "retry" means that CompanyCam
+    could not answer now. A label that is gone counts even when the photo itself cannot be read.
     """
     photo_id = str(source.get("id", ""))
     project_id = source.get("project_id")
     if source.get("kind") != "companycam" or not photo_id.isdecimal() or not project_id:
         return "held"
     page, rows = companycam(key, fetch)
+    label = project_permission(rows, project_id, permission_tag)
+    if label == "held":
+        return "held"
     try:
         photo = page("/photos/" + photo_id)
         if not isinstance(photo, dict):
@@ -355,7 +359,18 @@ def recheck_company(source, key, fetch=request, *, permission_tag):
         return "held"
     if str(photo.get("project_id")) != project_id or not candidate_url(photo):
         return "held"
-    return project_permission(rows, project_id, permission_tag)
+    return label
+
+
+def job_photos(key, project_id, fetch=request):
+    """The photos filed under this job now, also those that were moved there."""
+    _, rows = companycam(key, fetch)
+    try:
+        return {photo_ref(dict(kind="companycam", id=p["id"])) for p in rows("/projects/" + project_id + "/photos")}
+    except RemoteError as exc:
+        if exc.status in (404, 410):
+            return set()
+        raise
 
 
 def recheck_repo(source, repo):

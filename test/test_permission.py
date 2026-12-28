@@ -8,6 +8,7 @@ from base import SUNDAY, Mini
 from social.api import Blotato
 from social.planner import CT
 from social.runtime import Cycle, State
+from social.workflow import upload_key
 
 
 class BeforeUpload(Mini):
@@ -106,12 +107,13 @@ class Sweep(Mini):
         self.tick()
         self.assertEqual((len(self.deletes()), len(self.mail)), (3, 1))
 
-    def test_every_cycle_asks_again_for_every_job_still_on_the_calendar(self):
+    def test_every_cycle_asks_again_for_every_photo_still_on_the_calendar(self):
         for minutes in (0, 15, 30):
             before = len(self.web.calls)
             self.tick(SUNDAY + timedelta(days=1, minutes=minutes))
             asked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
-            self.assertEqual(asked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
+            self.assertEqual(asked, [f"/v2/{path}" for n in range(101, 108)
+                                     for path in (f"projects/{n + 600}/labels", f"photos/{n}", f"photos/{n}/tags")])
 
     def test_posts_hank_moved_edited_or_copied_in_blotato_are_still_found(self):
         moved, edited, copied = sorted(self.of_job("701"))
@@ -227,6 +229,60 @@ class Sweep(Mini):
         looked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
         self.assertEqual(looked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
         self.assertNotIn("eden", self.mail[0][2].lower())
+
+
+    # Permission is asked for the photo, wherever it is filed now, and not for the job it was approved under.
+
+    def test_a_photo_moved_to_another_job_comes_down_with_or_without_a_label_there(self):
+        ledger, schedules, status = json.dumps(self.data), dict(self.web.schedules), dict(self.web.status)
+        for labels in ([], ["Photo OK"]):
+            with self.subTest(labels=labels):
+                self.data = json.loads(ledger)
+                self.write_ledger()
+                self.web.schedules, self.web.status = dict(schedules), dict(status)
+                self.mail.clear()
+                doomed = self.of_job("702")
+                self.web.photos["102"]["project_id"] = 703
+                self.web.labels["703"] = labels
+                self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
+                self.assertFalse(doomed & set(self.web.schedules))
+                self.assertEqual(len(self.web.schedules), 32 if labels else 29)
+                self.assertIn("moved to another job", self.mail[0][2])
+                self.assertEqual(self.mail[0][2].count("Deleted: 2026-12-01"), 3)
+
+    def test_a_photo_changed_or_not_found_since_the_approval_comes_down(self):
+        self.web.photos["101"].update(hash="new")
+        del self.web.photos["102"]
+        self.web.photo_tags["103"] = ["after", "drone", "face"]
+        self.web.photos["104"].update(status="deleted")
+        self.assertTrue(self.tick(SUNDAY + timedelta(hours=20)))
+        self.assertEqual(len(self.web.schedules), 35 - 12)
+        self.assertLessEqual(self.eden, set(self.web.schedules))
+
+    def test_a_photo_that_cannot_be_read_is_named_and_a_lost_label_still_counts(self):
+        self.web.fail["GET", "/v2/photos/10"] = 503
+        self.web.labels["704"] = []
+        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
+        self.assertEqual(len(self.web.schedules), 32)  # job 704 only
+        body = next(m[2] for m in self.mail if "not finished" in m[1])
+        self.assertIn("NOT CHECKED: 2026-12-02 · CompanyCam photo 103 from job 703", body)
+        self.assertNotIn("photo 104", body)
+        count = len(self.mail)
+        self.tick()
+        self.assertEqual(len(self.mail), count)
+
+    def test_a_moved_photo_approved_again_is_not_judged_by_its_old_job(self):
+        """Same slot, same pixels: the new approval must not share an address with the old one."""
+        fb = next(i for i in self.of_job("705") if self.web.schedules[i]["draft"]["target"]["targetType"] == "facebook")
+        self.assertIn(fb, self.web.schedules)
+        old = self.data["posts"]["acacia/2026-12-04/facebook"]["media"]
+        self.web.photos["105"].update(project_id=706, updated_at=11)
+        self.tick(SUNDAY + timedelta(hours=1))
+        day = self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"][4]
+        again = json.loads(json.dumps(day))
+        again["photo"]["source"].update(project_id="706", version="11/abc")
+        self.assertNotEqual(upload_key("acacia", day), upload_key("acacia", again))
+        self.assertEqual(self.data["uploads"][upload_key("acacia", day)], old)
 
 
 class EdenPhotos(Mini):

@@ -57,6 +57,28 @@ def approval(comments, owner, token, batches):
     return dropped
 
 
+def left_out(comments, owner, batches):
+    """Every post Hank named after "drop" in any /approve line: older, edited and unreadable lines count too."""
+    posts, found = {day["id"]: day["platforms"] for batch in batches for day in batch["days"]}, set()
+    for line in approve_lines(comments, owner):
+        _, _, named = line["body"].lower().partition("drop")
+        for post, dash, code in re.findall(r"\b([ae]\d+)\b(-?)(\w*)", named):
+            feeds = posts.get(post.upper(), [])
+            found.update((post.upper(), p) for p in feeds if not dash or p == CODES.get(code))
+    return found
+
+
+def upload_key(brand, day):
+    """One upload per post number and approved photo. A photo approved again after a change gets a new address."""
+    source = day["photo"]["source"]
+    return "/".join(map(str, (brand, day["time"][:10], day["photo"]["sha"], source.get("project_id"), source.get("version"))))
+
+
+def origin(source, media):
+    """What the ledger keeps about a post's photo: enough to ask for its permission again."""
+    return dict(media=media, project=source.get("project_id"), photo=photo_ref(source), version=source.get("version"))
+
+
 def post_body(batch, day, platform, media):
     dest = batch["destinations"][platform]
     target = {"targetType": platform}
@@ -116,7 +138,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 ready.append((key, platform))
         if not ready:
             continue
-        origin, media = {}, None
+        about, media = {}, None
         if day["photo"]:
             source = day["photo"]["source"]
             verdict = recheck(source)
@@ -127,20 +149,20 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 for key, _ in ready:
                     settle(key, day, "held", reason="the photo or its permission was withdrawn or changed")
                 continue
-            # One upload per post number and photo. Its address is unique, which is how the sweep finds
-            # the scheduled posts later, even after Hank edits or moves them in Blotato.
-            pixels = f"{slot}/{day['photo']['sha']}"
+            # The address is unique, which is how the sweep finds the scheduled posts later, even after
+            # Hank edits or moves them in Blotato.
+            pixels = upload_key(brand, day)
             if pixels not in uploads:
                 uploads[pixels] = api.upload(photo(day["photo"]["sha"]))
                 store.save()
             media = uploads[pixels]
-            origin = dict(media=media, project=source.get("project_id"), photo=photo_ref(source))
+            about = origin(source, media)
         for key, platform in ready:
             if due - clock() < LEAD:  # the upload or an earlier post took too long
                 settle(key, day, "missed")
                 continue
-            origin["to"] = place(batch["destinations"][platform])
-            settle(key, day, "uncertain", **origin)
+            about["to"] = place(batch["destinations"][platform])
+            settle(key, day, "uncertain", **about)
             try:
                 result = api.post("/posts", post_body(batch, day, platform, media))
             except RemoteError as exc:
@@ -149,7 +171,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                     store.save()
                     return False
                 if exc.status in REFUSED:
-                    settle(key, day, "refused", reason=f"Blotato refused it (HTTP {exc.status})", **origin)
+                    settle(key, day, "refused", reason=f"Blotato refused it (HTTP {exc.status})", **about)
                     continue
                 raise
             row = posts[key]

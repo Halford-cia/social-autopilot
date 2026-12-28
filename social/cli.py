@@ -10,9 +10,10 @@ from .api import Blotato, MissingKey, RemoteError, secret
 from .claude import Claude
 from .issues import Issues
 from .mail import flush
+from .media import job_photos
 from .planner import BRANDS, CT, FEEDS, LABELS, place, plan, render
 from .runtime import Cycle, State, check_destinations, read_settings, request_preview
-from .sweep import Unclear, describe, find_photos, remove, strangers, waiting
+from .sweep import Unclear, describe, end_hold, find_photos, listed, remove, strangers, unprovable, waiting
 from .writing import write_week
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,16 +114,25 @@ def compare_calendar(api):
     ledger = DATA / "ledger"
     with State(ledger) as store:
         found, held = strangers(store.data, waiting(api)), store.data["compare"]
-        if not found:
-            store.data["compare"] = False
+        lines, unnamed = listed(store.data, found), held and unprovable(store.data, found)
+        if held and not found:
+            end_hold(store, api, now())
         store.save()
     if not found:
         print("COMPARED: every waiting post in Blotato is in the ledger.")
         return 0
-    print("\n".join(["Waiting in Blotato but not in the ledger:", *found]))
+    print("\n".join(["Waiting in Blotato but not in the ledger:", *lines]))
     if not held:
         print("COMPARED: nothing is on hold. These are posts you made, copied or moved by hand.")
         return 0
+    if unnamed:
+        print("ON HOLD: nothing new is posted. The Mini cannot tell which customer's photo the posts marked PHOTO UNKNOWN "
+              "carry, so it could never withdraw them. Delete them in Blotato's calendar, then run this again. If their "
+              "week is approved, the Mini makes them again.")
+        return 1
+    print("A post that fills an approved slot is not made again. If another one is a post of the week that you reworded, "
+          "first comment on its preview that it is left out (drop A2-gbp), and wait for the next cycle. Otherwise the "
+          "Mini posts it a second time.")
     # The ledger is free while the question waits.
     if input("Did you make, copy or move ALL of these by hand, and do you want to keep them? Type yes: ").strip().lower() != "yes":
         print("ON HOLD: nothing new is posted. Delete the posts the Mini made in Blotato's calendar, then run this again.")
@@ -131,18 +141,24 @@ def compare_calendar(api):
         if strangers(store.data, waiting(api)) != found:
             print("ON HOLD: the calendar changed in the meantime. Run this again.")
             return 1
-        store.data["compare"] = False
-        store.save()
+        end_hold(store, api, now(), found)
     print("COMPARED: these posts stay, and the Mini goes on at its next cycle.")
     return 0
 
 
 def remove_photo(what, post):
     """Show what goes, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
-    ledger = DATA / "ledger"
+    ledger, filed, unsure = DATA / "ledger", set(), ""
+    if post is None and what.isascii() and what.isdecimal():
+        try:
+            filed = job_photos(secret("COMPANYCAM_API_KEY"), what)
+        except Exception:  # noqa: BLE001 - a job is also removed while CompanyCam is down
+            unsure = (f"CompanyCam did not say which photos are in job {what} now. If one was moved there after its "
+                      "approval, take it out with its preview's code and post number, or run this again later.")
+            print(unsure)
     with State(ledger) as store:
         try:
-            photos = find_photos(store.data, what, post)
+            photos = find_photos(store.data, what, post, filed)
         except Unclear as exc:
             print(f"NOT DONE: nothing was changed. {exc}")
             return 1
@@ -164,6 +180,9 @@ def remove_photo(what, post):
     print("\n".join(lines or ["No post with this photo was waiting in Blotato."]))
     if not finished:
         print("NOT CONFIRMED: do what the lines above say in Blotato's calendar, or run this again.")
+        return 1
+    if unsure:
+        print(f"NOT CONFIRMED: the posts above are done, but there may be more. {unsure}")
         return 1
     print("CONFIRMED: no post with this photo is left in Blotato's calendar, and the photo is never used again.")
     if any("PUBLISHED" in line for line in lines):

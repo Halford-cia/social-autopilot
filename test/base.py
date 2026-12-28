@@ -157,7 +157,9 @@ class Web:
             self.status[gone["sid"]] = "in-progress"  # documented answer for an ID it cannot match
             return b""
         if (method, path) == ("GET", "/posts"):
-            return {"items": self.listed}
+            when = datetime.fromisoformat
+            return {"items": [r for r in self.listed if "postTime" not in r
+                              or when(query["since"]) <= when(r["postTime"]) <= when(query["until"])]}
         if method == "GET" and path.startswith("/posts/"):
             sid = path.split("/")[2]
             return {"postSubmissionId": sid, "status": self.status.get(sid, "in-progress")}
@@ -178,6 +180,8 @@ class Web:
             return [{"value": t} for t in self.photo_tags[parts[1]]]
         if parts[0] == "photos":
             return self.photos.get(parts[1])
+        if parts[0] == "projects" and parts[-1] == "photos":
+            return [p for p in self.photos.values() if str(p["project_id"]) == parts[1]] if parts[1] in self.labels else None
         if parts[0] == "projects" and parts[-1] == "labels":
             found = self.labels.get(parts[1])
             return [{"value": label} for label in found] if isinstance(found, list) else found
@@ -185,7 +189,15 @@ class Web:
 
     def publish(self, schedule_id):
         """The slot arrives in Blotato."""
-        self.status[self.schedules.pop(schedule_id)["sid"]] = "published"
+        gone = self.schedules.pop(schedule_id)
+        self.status[gone["sid"]] = "published"
+        draft, target = gone["draft"], gone["draft"]["target"]
+        place = target.get("pageId") or target.get("locationId")
+        self.listed.append(dict(
+            id="published-" + schedule_id, postTime=gone["scheduledAt"], platform=target["targetType"],
+            text=draft["content"]["text"], mediaUrls=draft["content"]["mediaUrls"], state={"type": "published"},
+            account=dict(id=draft["accountId"], name="x", subaccount=place and dict(id=place, name="x")),
+        ))
 
     def to(self, platform, brand=None):
         return [s for s in self.sent if s["post"]["target"]["targetType"] == platform
