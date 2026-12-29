@@ -22,11 +22,27 @@ Run these on the Mini, in `~/social/social-autopilot`. Each starts with `.venv/b
 | `remove 1a2b3c4d5e6f A4` | The same for one photo: the one at A4 in the preview with that code |
 | `new-preview` | Replaces a week's preview with a new one under a new code |
 | `sweep` | Checks every waiting Acacia photo's permission once, now |
-| `compare` | After [restoring a backup](#restore-the-ledger-from-a-backup): lists waiting posts the ledger does not know |
+| `compare` | Lists the waiting posts the Mini [cannot place](#not-confirmed), and lets you keep your own |
 | `check-accounts` | Checks the account IDs and names in `config.json` against Blotato. It changes nothing |
 | `accounts` | Lists the account IDs in Blotato |
 
-If a command says **NOT DONE**, **NOT CONFIRMED**, **NOT FINISHED** or **ON HOLD**, it did not work completely. The same message says what to do.
+If a command says **NOT DONE**, **NOT CONFIRMED** or **NOT FINISHED**, it did not work completely. The same message says what to do.
+
+### NOT CONFIRMED
+
+The Mini says that something is confirmed, or that nothing was waiting, only right after it read Blotato's whole calendar and knew every post there. It knows the posts it made, by Blotato's own ID, and the posts you told it to keep.
+
+Any other waiting post puts it in doubt: one you made or copied in Blotato, one whose ID changed, or one made after the backup that the ledger came from. Then:
+
+- every command and every email about the posts says **NOT CONFIRMED** and lists those posts with time, account and first words;
+- nothing new is scheduled, and `new-preview` is refused;
+- an email repeats the list once a day, and at once when another such post appears.
+
+**Delete the listed posts in Blotato's calendar.** If the Mini made one for an approved week, it makes it again. To keep posts you made, copied or moved yourself, run `compare` and answer `yes`. That answer covers all posts on the list, so delete the others first. The Mini does not delete a post you kept when you close a week; the email lists it.
+
+- One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it and would post its slot again: delete it before you answer, and reword the one the Mini makes.
+- Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them.
+- If you kept a post with a photo the Mini does not know, `remove` stays **NOT CONFIRMED** while that post waits, and lists it for you to look at.
 
 ## Approve a week
 
@@ -58,10 +74,10 @@ These are the only two forms. The Mini reads the issue every 15 minutes. It then
 2. deletes every post of that week that still waits in Blotato's calendar: both brands, whatever preview it came from, also those you moved or reworded;
 3. sends one email for each brand that says what became of its posts, or **Nothing was waiting**.
 
-**If the two emails do not come within 30 minutes, delete the posts in Blotato's calendar yourself.**
+**If the two emails do not come within 30 minutes, delete the posts in Blotato's calendar yourself.** If they say [**NOT CONFIRMED**](#not-confirmed), the posts they list still go out: delete those too. Once that is settled, each brand gets a last email that confirms it.
 
 - **Only closing does this.** Editing the issue or a comment stops nothing. An edited preview cannot be approved any more, and an email says so if you try. An approval it already has stays valid.
-- **Each week has one open issue** as long as any of its posts waits. When a new preview replaces it, the Mini opens the new issue first and then closes the old one. If there is nothing new to approve, the old issue stays open. When the week is over and nothing waits any more, the Mini closes the issue itself. On Sundays the next week's issue is open as well: check the date in the title.
+- **Each week has one open issue** as long as any of its posts waits. When a new preview replaces it, the Mini opens the new issue first and then closes the old one. If you open the old one again, the Mini closes it again, and if you close it yourself, that stops the week too. If there is nothing new to approve, the old issue stays open. When the week is over and nothing waits any more, the Mini closes the issue itself. On Sundays the next week's issue is open as well: check the date in the title.
 - So leave the issue open as long as the posts should go out.
 - No setting in `config.json` can prevent this. It needs only the Mini's GitHub login and Blotato. If one of them fails, or you deleted the issue, an email says **closing the issue will not work now, delete the posts in Blotato**.
 
@@ -70,7 +86,7 @@ Then [ask for a new preview](#get-a-new-preview) if you want another version of 
 - If a post goes out in less than 15 minutes, or the Mini is paused or off, delete it in Blotato's calendar yourself.
 - The Mini knows each of its posts by Blotato's own ID, and deletes by that ID only. If the ID is missing or no longer in the calendar, the email says **NOT SURE**: nothing was deleted, and the slot stays taken. Look for the post in Blotato's calendar and on the platform, and delete it there yourself.
 - **NOT DELETED** means that Blotato refused. The Mini tries again every 15 minutes, and a new preview waits until those posts are gone.
-- A copy you made of a post is not deleted. The email names copies with the same photo on that feed as **STILL WAITING**.
+- A copy you made of a post is not deleted. Both emails list it, on any feed and also without a photo.
 - Posts that are already public stay. Take them down on the platform.
 
 ### Get a new preview
@@ -81,7 +97,7 @@ Then [ask for a new preview](#get-a-new-preview) if you want another version of 
 
 Use it after you closed a preview, or after correcting an account. The old preview's code can no longer approve anything, but its issue still stops the week until the new one is there. The new one arrives by email after the next cycle, and it needs its own approval.
 
-If you closed the old issue first, the whole rest of the week is offered again. If you did not, posts already in Blotato stay there and are not offered again. The same goes for posts marked **UNKNOWN** or **NOT SURE**, or taken out for permission. The new preview lists all of these at the top, and so does the email after its approval. Posts that were left out, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
+If you closed the old issue first, the whole rest of the week is offered again. If you did not, posts already in Blotato stay there and are not offered again. The same goes for posts marked **UNKNOWN** or **NOT SURE**, or taken out for permission. The new preview lists all of these at the top, and so does the email after its approval. Posts that were left out, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`. While a waiting post is [in doubt](#not-confirmed), it changes nothing.
 
 ## Acacia photo permission
 
@@ -90,7 +106,7 @@ When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as
 **If a customer changes their mind:**
 
 1. Remove the **Photo OK** label from the job in CompanyCam. The Mini deletes the job's waiting posts at its next cycle.
-2. If it cannot wait, run `.venv/bin/python -m social.cli remove 12345` with the job number. That number is at the end of the job's address in CompanyCam's web app. The command shows the photos and posts and asks once. It is finished only when it prints **CONFIRMED**.
+2. If it cannot wait, run `.venv/bin/python -m social.cli remove 12345` with the job number. That number is at the end of the job's address in CompanyCam's web app. The command shows the photos and posts and asks once. It is finished only when it prints **CONFIRMED**. If it says **NOT CONFIRMED**, look at the posts it lists: one of them may carry the photo.
 3. Take down posts that are already published yourself, on the platform. The Mini cannot. Look for every post the command or the email marks **ALREADY PUBLISHED** or **MAY BE PUBLISHED**.
 
 To take out one photo, use the code of the preview it was in, and its number there: `remove 1a2b3c4d5e6f A4`. The code is at the end of the preview's title and in the email that says the week is in Blotato. It keeps its meaning after a new preview, although it can no longer approve anything. The same number can be another photo in another preview, so `remove A4` alone is refused as soon as it could mean two photos, and the choices are listed. Stay Eden photos work the same way (`remove 1a2b3c4d5e6f E2`).
@@ -271,7 +287,7 @@ launchctl bootstrap "gui/$(id -u)" "$agent_plist"
 launchctl print "gui/$(id -u)/com.acacia.social-autopilot"
 ```
 
-If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`, or until none of them waits any more. You can approve the week meanwhile. To take that back, close the issue.
+If posts made by hand already wait in Blotato, every email says [**NOT CONFIRMED**](#not-confirmed) and lists them, and nothing is posted until you run `compare` and answer `yes`, or until none of them waits any more. You can approve the week meanwhile. To take that back, close the issue.
 
 Setup is done when the preview email arrives and its photos open on Hank's phone. The first draft can take a while, because every photo is screened. If macOS asks for Keychain or Mail access, allow it. The Mini waits a minute for that at most, and tries again at the next cycle. The Mini user must stay signed in.
 
@@ -295,20 +311,18 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.acacia.social
 
 ### Restore the ledger from a backup
 
-An older ledger does not know the posts made after the backup. The Mini notices that the ledger is not the one it saved last, and **posts nothing until the calendar was compared**. A new or lost ledger is treated the same way.
+An older ledger does not know the posts made after the backup. The Mini notices that the ledger is not the one it saved last, and **confirms and posts nothing until it knows every waiting post**. A new or lost ledger is treated the same way.
 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
 2. Put the whole `ledger` folder back, photos included.
-3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time. It also reads what was published since, so that nothing goes out a second time.
-4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it and would post its slot again: delete it before you answer, and reword the one the Mini makes. Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
+3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not know, with its feed and time. When none is left it also reads what was published since, so that nothing goes out a second time.
+4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to [keep them](#not-confirmed). It is finished when it says **COMPARED**.
 5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week, and close any other open issue of that week once the new one arrives: the Mini does not know it. If the backup is older than your approval, the Mini reads your latest comment on the preview again, so check that it is the approval you want.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 
-If you resume without step 3, the Mini compares by itself. It goes on if nothing is unknown, and otherwise emails the list and waits.
+If you resume without step 3, the Mini compares by itself. It goes on if every waiting post is known, and otherwise emails the list and waits.
 
-A post you keep this way has no saved ID. If you close the week later, the email says **NOT SURE** and you delete it in Blotato.
-
-Until a listed post is deleted, the Mini may not withdraw it if its job loses the label. It also gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
+Until a listed post is deleted, the Mini cannot withdraw it if its job loses the label, and `remove` and `sweep` say **NOT CONFIRMED**. The Mini gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
 
 ## How it behaves
 
@@ -324,7 +338,7 @@ Until a listed post is deleted, the Mini may not withdraw it if its job loses th
 
 **Claude spending.** `maxTokensPerRun` (example 16000) limits one cycle, and `monthlySpendLimitCents` (example 1000, which is $10) limits a UTC month. At the limit, drafting stops; approvals and the permission sweep go on. Prices are in `social/claude.py`, last checked November 27, 2026.
 
-**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, each post's ID in Blotato's calendar, which photo and job it carries, where it was last seen, and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
+**Ledger.** `~/Library/Application Support/social-autopilot/ledger/` records what was scheduled, each post's ID in Blotato's calendar, which photo and job it carries, where it was last seen, the posts you kept, and the removed photos. The sweep depends on it, so back it up privately and do not delete it.
 
 ### When the Acacia facts change
 

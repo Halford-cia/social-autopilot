@@ -56,6 +56,14 @@ class CommandLine(Mini):
 
         return answer
 
+    def hold(self, *keys):
+        """As if these posts had been held, and never reached Blotato."""
+        for key in keys:
+            row = self.data["posts"][key]
+            del self.web.schedules[row.pop("schedule")]
+            row.update(status="held")
+        self.save()
+
     def of(self, key):
         """The waiting schedules that carry the same photo as this post."""
         media = self.data["posts"][key]["media"]
@@ -127,10 +135,7 @@ class NewPreview(CommandLine):
         self.comment(f"/approve {old} drop A2")
         self.tick()
         self.assertEqual(len(self.web.to("facebook", "eden")), 7)
-        for n in (1, 2, 3):  # three Page posts were held, as after a wrong Page
-            row = self.data["posts"][f"eden/2026-12-0{n}/facebook"]
-            row.update(status="held")
-        self.save()
+        self.hold(*(f"eden/2026-12-0{n}/facebook" for n in (1, 2, 3)))  # as after a wrong Page
         page["pageId"] = "eden-corrected-page"
         self.confirm()
         sent = len(self.web.sent)
@@ -167,8 +172,7 @@ class NewPreview(CommandLine):
     def test_two_weeks_can_be_asked_for_at_once(self):
         self.approved()
         self.tick(datetime(2026, 12, 6, 9, tzinfo=CT))
-        self.data["posts"]["acacia/2026-12-06/facebook"].update(status="held")
-        self.save()
+        self.hold("acacia/2026-12-06/facebook")
         for week in ("2026-12-07", "2026-11-30"):
             self.assertEqual(self.cli("new-preview", "--week", week)[0], 0)
         self.tick()
@@ -177,8 +181,7 @@ class NewPreview(CommandLine):
 
     def test_a_new_photo_for_a_slot_is_uploaded_and_not_the_old_one(self):
         self.approved()
-        self.data["posts"]["acacia/2026-12-04/facebook"].update(status="held")
-        self.save()
+        self.hold("acacia/2026-12-04/facebook")
         first = self.data["posts"]["acacia/2026-12-04/instagram"]["media"]
         self.cli("new-preview")
         self.tick()
@@ -195,8 +198,7 @@ class NewPreview(CommandLine):
         self.assertEqual(len(self.repo.titles), 1)
         self.assertIn("nothing left to approve", self.subjects()[-1])
         self.assertEqual(self.data["redraft"], [])
-        self.data["posts"]["acacia/2026-12-05/facebook"].update(status="held")
-        self.save()
+        self.hold("acacia/2026-12-05/facebook")
         self.cli("new-preview")
         self.facts.side_effect = ValueError("not now")
         self.tick()
@@ -334,10 +336,7 @@ class RightPhoto(CommandLine):
         if held:
             self.comment("/approve " + self.code())
             self.tick()
-            row = self.data["posts"][held]
-            del self.web.schedules[row["schedule"]]
-            row.update(status="held")
-            self.save()
+            self.hold(held)
         self.now = datetime(2026, 11, 30, 10, tzinfo=CT)
         self.cli("new-preview")
         self.tick()
@@ -763,7 +762,7 @@ class Backup(CommandLine):
         for minutes in (15, 30):  # resumed without comparing
             self.tick(SUNDAY + timedelta(hours=1, minutes=minutes))
         self.check_no_duplicates(35)
-        self.assertEqual(self.subjects().count("Stay Eden + Acacia Roofing · nothing is posted until you compare the calendar"), 1)
+        self.assertEqual(self.subjects().count("Stay Eden + Acacia Roofing · NOT CONFIRMED: posts wait in Blotato that the Mini cannot place"), 1)
         self.assertEqual(self.mail[-1][2].count("Google Business Profile"), 7)
         listed = self.listed()
         self.assertEqual((len(listed), sum("Google Business Profile" in line for line in listed)), (7, 7))
@@ -809,14 +808,14 @@ class Backup(CommandLine):
         self.tick()
         self.check_no_duplicates(35)
 
-    def test_hank_can_keep_his_own_posts_and_is_asked_only_after_a_restore(self):
+    def test_hank_can_keep_his_own_posts_and_is_asked_again_after_a_restore(self):
         self.approved()
         source = next(iter(self.web.schedules))
         self.web.schedules["copy"] = dict(self.web.schedules[source], scheduledAt="2026-12-19T16:00:00Z")
-        code, text = self.cli("compare", answers=())  # nothing is on hold: no question
-        self.assertEqual((code, text.count("Sat Dec 19")), (0, 1))
         backup = self.back_up()
-        self.tick()
+        code, text = self.cli("compare")
+        self.assertEqual((code, text.count("Sat Dec 19")), (0, 1))
+        self.assertEqual(self.cli("compare", answers=())[0], 0)  # settled: no question
         self.restore(backup)
         self.assertEqual(self.cli("compare", answers=("",))[0], 1)
         self.assertTrue(self.data["compare"])

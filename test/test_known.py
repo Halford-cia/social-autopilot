@@ -37,7 +37,8 @@ class Known(CommandLine):
     def told(self, now=None):
         self.mail.clear()
         self.tick(now)
-        return {subject.split(" · ")[0]: body for _, subject, body in self.mail if "is cancelled" in subject}
+        return {subject.split(" · ")[0]: body for _, subject, body in self.mail
+                if "is cancelled" in subject or "is closed, but NOT CONFIRMED" in subject}
 
     def text_week(self):
         """No Acacia photo is permitted, so Facebook and Google get text alone."""
@@ -169,8 +170,7 @@ class Closed(Known):
         self.assertNotIn("already scheduled", self.repo.bodies[2])
 
     def test_an_issue_the_mini_closed_itself_takes_nothing_down(self):
-        self.data["posts"][A2].update(status="held")
-        self.save()
+        self.hold(A2)
         self.cli("new-preview")
         real = self.repo.close
 
@@ -182,7 +182,7 @@ class Closed(Known):
             self.assertFalse(self.tick())
         self.tick()
         self.tick()
-        self.assertEqual((len(self.web.schedules), len(self.repo.titles)), (35, 2))
+        self.assertEqual((len(self.web.schedules), len(self.repo.titles)), (34, 2))
 
     def test_an_unclear_answer_from_github_takes_nothing_down(self):
         with patch.object(self.repo, "read", side_effect=RuntimeError("GitHub operation failed")):
@@ -408,14 +408,14 @@ class LateAndUnsure(Known):
 
     LATE = "2026-12-07T04:30:00Z"  # Sunday 10:30 PM
 
-    def check_warning(self, own):
+    def check_warning(self, own, words="NOT SURE, so nothing was deleted.*Stay Eden E7 · Facebook Page.*NOT CONFIRMED.*10:30 PM"):
         for i in [i for i in self.web.schedules if i != own]:
             self.web.publish(i)
         for now in (at(6, 20), at(7, 0, 5)):  # still waiting on Monday, if Hank moved it that far
             self.tick(now)
             self.assertIn(1, self.repo.open())
         body = self.close(at(7, 0, 15))["Stay Eden"]
-        self.assertRegex(body, "NOT SURE, so nothing was deleted.*Stay Eden E7 · Facebook Page")
+        self.assertRegex(body, "(?s)" + words)
         self.assertIn(own, self.web.schedules)
 
     def test_a_move_that_changed_the_id(self):
@@ -430,10 +430,10 @@ class LateAndUnsure(Known):
         self.tick(MONDAY)
         own = self.one("eden/2026-12-06/facebook")
         self.move(own, self.LATE)
-        row = self.data["posts"]["eden/2026-12-06/facebook"]
-        del row["schedule"], row["id"]  # as after `compare`
+        del self.data["posts"]["eden/2026-12-06/facebook"]  # the backup is from before it was made
         self.save()
-        self.check_warning(own)
+        self.assertEqual(self.cli("compare")[0], 0)
+        self.check_warning(own, "You kept these posts yourself.*Sun Dec 06, 10:30 PM CT · Stay Eden · Facebook Page")
 
     def test_once_it_is_out_the_mini_closes_the_issue(self):
         self.approved()
@@ -489,6 +489,10 @@ class MovedText(Known):
                       "Wed Dec 02, 10:00 AM CT", body)
         self.assertEqual((body.count("NOT SURE"), body.count("Deleted: ")), (1, 13))
         self.assertRegex(body, "NOT SURE, so nothing was deleted.*Acacia Roofing A4 · Facebook Page")
+        for text in ("New announcement", "Thu Dec 03, 12:15 PM CT"):  # both are named, as the Mini cannot place them
+            self.assertIn(text, body.split("NOT CONFIRMED")[1])
+        self.assertEqual(self.cli("new-preview")[0], 1)  # nothing new while they are in doubt
+        self.assertEqual(self.cli("compare")[0], 0)
         self.cli("new-preview")  # and the slot that is not sure is not offered again
         self.tick()
         self.assertRegex(self.repo.bodies[2], "A4 · .* · Facebook Page · UNKNOWN")
@@ -503,8 +507,7 @@ class MovedPhoto(Known):
         self.move(own, "2026-12-01T22:00:00Z")
         body = self.close()["Acacia Roofing"]
         self.assertEqual(set(self.web.schedules), {"copy"})
-        self.assertRegex(body, "STILL WAITING, another post with the same photo.*Acacia Roofing A2 · Facebook Page · "
-                               "Fri Dec 04, 12:00 PM CT")
+        self.assertRegex(body, "(?s)NOT CONFIRMED: .*Fri Dec 04, 12:00 PM CT · Acacia Roofing · Facebook Page")
 
 
 class IdNotSeen(Known):
@@ -593,18 +596,12 @@ class SameByHand(Known):
         self.web.schedules["by hand"] = dict(draft=post_body(batch, day, day["platforms"][0], None)["post"],
                                              scheduledAt=day["time"], sid="by hand")
         self.comment("/approve " + self.code())
-        real, lost = self.web.blotato, []
-
-        def blotato(method, path, query, body):
-            if (method, path) == ("POST", "/v2/posts") and not lost and body["post"]["accountId"].startswith("acacia"):
-                lost.append(path)
-                raise TimeoutError
-            return real(method, path, query, body)
-
-        self.web.blotato = blotato
         self.tick()
+        self.assertEqual(self.web.sent, [])
+        self.assertEqual(self.cli("compare")[0], 0)
         self.tick()
-        self.assertIn("NOT SURE", self.close()["Acacia Roofing"])
+        self.assertEqual(len(self.web.schedules), 28)  # it fills its slot, which is not posted a second time
+        self.assertIn("You kept these posts yourself", self.close()["Acacia Roofing"])
         self.assertEqual(set(self.web.schedules), {"by hand"})
 
 
@@ -644,6 +641,7 @@ class PhotoTie(Known):
                 self.tick(MONDAY + timedelta(hours=1))
                 self.close()
                 self.assertEqual(set(self.web.schedules), {"copy"})
+                self.assertEqual(self.cli("compare")[0], 0)  # he keeps it, and its photo is still checked
                 self.assertEqual(self.cli("new-preview")[0], 0)
                 self.assertNotIn(A2, self.data["posts"])
                 self.tick()
@@ -694,8 +692,9 @@ class OldLedger(Known):
                 self.web.labels["702"] = []
                 if command == "tick":
                     self.assertTrue(self.tick())
+                    self.assertIn("NOT CONFIRMED", self.mail[-1][1])  # this ledger never saved a calendar ID
                 else:
-                    self.assertEqual(self.cli(command, *["702"] * (command == "remove"))[0], 0)
+                    self.assertEqual(self.cli(command, *["702"] * (command == "remove"))[0], 1)
                 self.assertFalse(doomed & set(self.web.schedules))
                 self.assertEqual(len(self.web.schedules), 32)
                 self.assertEqual(self.close()["Acacia Roofing"].count("NOT SURE"), 18)

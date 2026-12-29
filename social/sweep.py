@@ -11,6 +11,7 @@ from .workflow import origin, upload_key
 
 DAY, SOON = timedelta(days=1), timedelta(minutes=15)
 OPEN = ("scheduled", "uncertain")
+CLI = ".venv/bin/python -m social.cli"
 Waiting = namedtuple("Waiting", "id platform place time urls text")
 
 
@@ -251,31 +252,6 @@ def sweep(store, api, now, permitted, again=()):
     return lines, finished
 
 
-def match(w, platform, row):
-    """How well a waiting post fits a ledger row: 0 is not at all. Its own ID, or the same account and its photo
-    or time. This only says what the ledger accounts for. Nothing is ever deleted because of it."""
-    if w.id == row.get("schedule"):
-        return 4
-    if w.platform != platform or w.place not in (None, row.get("to")):
-        return 0
-    return 2 * (row.get("media") in w.urls) + same_time(w.time, row["due"])
-
-
-def may_wait(api, data, rows):
-    """Whether one of these posts may still go out.
-
-    A post without its saved ID in the calendar may be any post on its account that the ledger does not know,
-    moved to any time, unless Blotato says that it went out or failed.
-    """
-    calendar, ids = waiting(api), {row.get("schedule") for row in data["posts"].values()}
-    here, strange = {w.id for w in calendar}, [w for w in calendar if w.id not in ids]
-    return any(
-        row.get("schedule") in here
-        or any(w.platform == key.split("/")[2] and (w.place == row.get("to") or None in (w.place, row.get("to")))
-               for w in strange) and outcome(api, row) not in ("published", "failed")
-        for key, row in rows.items())
-
-
 def take_back(store, api, rows):
     """Delete a closed week's posts. rows: {ledger key: row}. Returns [(key, outcome, line for Hank)].
 
@@ -304,6 +280,8 @@ def take_back(store, api, rows):
             found.append((key, "Deleted", f"Deleted: {label}"))
             data["calendar"].pop(row["schedule"], None)
             del data["posts"][key]
+        elif row.get("kept") in left:
+            continue  # Hank kept it himself, and the email lists it as his
         elif (answer := outcome(api, row)) == "published":
             row["status"] = "published"
         elif answer == "failed":
@@ -313,83 +291,118 @@ def take_back(store, api, rows):
             found.append((key, "NOT SURE", "NOT SURE, so nothing was deleted. Look for this post in Blotato's calendar and "
                           f"on the platform, and delete it there yourself. Its slot stays taken: {label}"))
             row["status"] = "uncertain"
-        found += [(key, w.id, "STILL WAITING, another post with the same photo. Delete it in Blotato's calendar if you do "
-                   f"not want it: {named(key)} · {LABELS[platform]} · {clock_time(w.time) if w.time else 'no time'}")
-                  for w in left.values() if w.id != row.get("schedule") and w.platform == platform
-                  and row.get("media") in w.urls]
     return found
 
 
 def strangers(data, calendar):
-    """Waiting posts the ledger does not account for: made after the backup it was restored from, or by hand.
+    """Waiting posts the ledger cannot place. It knows a post by Blotato's own ID alone: one it made, or one Hank kept.
 
-    One ledger row accounts for one calendar entry, in the same account, with its photo or at its time.
-    So a second copy, and a post in another feed with the same photo, are both listed.
+    A copy, a post made by hand, one whose ID changed and one made after a backup are all strangers. While there is
+    one, nothing is called confirmed and nothing new is scheduled.
     """
-    rows = [(key.split("/")[2], row) for key, row in data["posts"].items() if row["status"] in OPEN]
-    pairs = sorted(((match(w, *row), i, j) for i, w in enumerate(calendar) for j, row in enumerate(rows)), reverse=True)
-    accounted, used = set(), set()
-    for score, i, j in pairs:
-        if score and i not in accounted and j not in used:
-            accounted.add(i)
-            used.add(j)
-    return [w for i, w in sorted(enumerate(calendar), key=lambda item: item[1].time or "") if i not in accounted]
+    known = {row.get("schedule") for row in data["posts"].values() if row["status"] in OPEN} | set(data["kept"])
+    return sorted((w for w in calendar if w.id not in known), key=lambda w: w.time or "")
 
 
-def listed(data, posts):
-    owners = {place(dest): BRANDS[draft["batch"]["brand"]] for draft in data["drafts"].values() if "batch" in draft
-              for dest in draft["batch"]["destinations"].values()}
-    slots = {post.id: f"fills the approved slot of {key.split('/')[1]}" for key, (post, _) in filled(data, posts).items()}
-    slots |= {post.id: slots[post.id] + ", PHOTO UNKNOWN" for post in unprovable(data, posts)}
+def look(store, api, now):
+    """Read Blotato's calendar and return it. Only right after this may anything be called confirmed.
+
+    New posts get their calendar ID here. A restored ledger counts again once it can place every waiting post.
+    """
+    calendar = waiting(api)
+    observe(store.data, calendar, now)
+    if store.data["compare"] and not strangers(store.data, calendar):
+        settle(store, api, now)
+    store.save()
+    return calendar
+
+
+def doubt(data, calendar, now):
+    """The one text for every command and email that cannot be sure, or "" when every waiting post is known."""
+    if calendar is None or data["compare"] and not strangers(data, calendar):
+        return ("NOT CONFIRMED: Blotato could not be read completely just now, so posts may wait there that the Mini does "
+                "not know. Look in its calendar: https://my.blotato.com")
+    if not (posts := strangers(data, calendar)):
+        return ""
+    return (
+        f"NOT CONFIRMED: the Mini cannot place every post that waits in Blotato. What is listed here ({len(posts)}) still "
+        "goes out, and the Mini cannot stop it or check its photo's permission:\n\n" + "\n".join(listed(data, posts, now))
+        + "\n\nDelete them in Blotato's calendar now: https://my.blotato.com\nIf the Mini made one for an approved week, "
+        "it makes it again. To keep posts that you made, copied or moved yourself, run this on the Mini:\n"
+        f"{CLI} compare\n\nUntil this is settled nothing new is scheduled, and an email repeats it once a day."
+    )
+
+
+def owners(data):
+    """{account, Page or location: brand}, from every week drafted so far."""
+    return {place(dest): draft["batch"]["brand"] for draft in data["drafts"].values() if "batch" in draft
+            for dest in draft["batch"]["destinations"].values()}
+
+
+def listed(data, posts, now):
+    brands = owners(data)
+    slots = {post.id: f"fills the approved slot of {key.split('/')[1]}" for key, (post, _) in filled(data, posts, now).items()}
+    slots |= {post.id: slots[post.id] + ", PHOTO UNKNOWN" for post in unprovable(data, posts, now)}
     return [
-        "  " + " · ".join(filter(None, [clock_time(w.time) if w.time else "no time", owners.get(w.place),
-                                        LABELS.get(w.platform, w.platform), w.text[:60], slots.get(w.id)]))
+        "  " + " · ".join(filter(None, [
+            clock_time(w.time) if w.time else "no time", BRANDS.get(brands.get(w.place)) or f"account {w.place}",
+            LABELS.get(w.platform, w.platform), w.text[:60] or "no words", slots.get(w.id)]))
         for w in posts
     ]
 
 
-def filled(data, posts):
-    """{ledger key: (post, new row)}: which unsent slots of a previewed week these unknown posts already fill.
+def current(data, now):
+    """{brand/week: batch} of the drafted weeks that are not over, whatever became of their previews."""
+    return {slot: draft["batch"] for slot, draft in data["drafts"].items()
+            if "batch" in draft and monday(slot) + 7 * DAY > now}
 
-    A post fills the slot whose approved words or photo it carries on that feed, at any time, so one that
-    Hank moved counts too. The row has the photo only if its address is known: that alone proves which it is.
-    If he also left the slot out, the post is his own now: the slot stays empty, and the post stays.
+
+def monday(slot):
+    return datetime.fromisoformat(slot.split("/")[1]).replace(tzinfo=CT)
+
+
+def filled(data, posts, now):
+    """{ledger key: (post, new row)}: which unsent slots of a drafted week these unknown posts already fill.
+
+    A post fills the slot whose approved words or photo it carries on that feed, at any time from a week before, so
+    one that Hank moved counts too. The row has the photo only if its address is known: that alone proves which it
+    is. If he also left the slot out, the post is his own now: the slot stays empty, and the post stays.
     """
     left, found = list(posts), {}
-    for preview in data["previews"]:
-        dropped = preview.get("approval", {}).get("drop", [])
-        for brand in preview["brands"] if preview["state"] in ("open", "approved") else ():
-            batch = data["drafts"][f"{brand}/{preview['week']}"]["batch"]
-            for day in batch["days"]:
-                address = data["uploads"].get(upload_key(brand, day)) if day["photo"] else None
-                for platform in day["platforms"]:
-                    key, to = f"{brand}/{day['time'][:10]}/{platform}", place(batch["destinations"][platform])
-                    words = caption(brand, day, platform).split()
-                    post = next((w for w in left if w.platform == platform and w.place in (None, to)
-                                 and (w.text.split() == words or address in w.urls)), None)
-                    if post and key not in data["posts"]:
-                        left.remove(post)
-                        photo = origin(day["photo"]["source"], address) if address in post.urls else {}
-                        status = "dropped" if day["id"] in dropped else "scheduled"
-                        found[key] = post, dict(status=status, due=day["time"], to=to, **photo)
+    for slot, batch in current(data, now).items():
+        brand, week = slot.split("/")
+        shown = [p for p in data["previews"] if p["week"] == week and brand in p["brands"]]
+        dropped = shown[-1].get("approval", {}).get("drop", []) if shown else []
+        for day in batch["days"]:
+            address = data["uploads"].get(upload_key(brand, day)) if day["photo"] else None
+            for platform in day["platforms"]:
+                key, to = f"{brand}/{day['time'][:10]}/{platform}", place(batch["destinations"][platform])
+                words = caption(brand, day, platform).split()
+                post = next((w for w in left if w.platform == platform and w.place in (None, to)
+                             and (w.text.split() == words or address in w.urls)
+                             and not (w.time and past(w.time, monday(slot) - 7 * DAY))), None)
+                if post and key not in data["posts"]:
+                    left.remove(post)
+                    photo = origin(day["photo"]["source"], address) if address in post.urls else {}
+                    status = "dropped" if day["id"] in dropped else "scheduled"
+                    found[key] = post, dict(status=status, due=day["time"], to=to, **photo)
     return found
 
 
-def unprovable(data, posts):
+def unprovable(data, posts, now):
     """Those that fill an Acacia slot with a photo the ledger cannot name: nobody could withdraw them."""
-    return [post for key, (post, row) in filled(data, posts).items()
+    return [post for key, (post, row) in filled(data, posts, now).items()
             if key.startswith("acacia/") and post.urls and "media" not in row]
 
 
 def published(api, data, now):
-    """Posts that went out since a week before the first previewed week that is not finished."""
-    weeks = [p["week"] for p in data["previews"] if p["state"] in ("open", "approved")]
+    """Posts that went out since a week before the first drafted week that is not over."""
+    weeks = [monday(slot) for slot in current(data, now)]
     if not weeks:
         return []
-    since = datetime.fromisoformat(min(weeks)).replace(tzinfo=CT) - timedelta(days=7)
     found = []
-    for item in pages(api.get, "/posts", source="all", status="published", limit=250, since=since.isoformat(),
-                      until=now.isoformat()):
+    for item in pages(api.get, "/posts", source="all", status="published", limit=250,
+                      since=(min(weeks) - 7 * DAY).isoformat(), until=now.isoformat()):
         account = item.get("account") or {}
         owner = account if item.get("platform") == "instagram" else account.get("subaccount") or {}
         found.append(Waiting(item["id"], item.get("platform"), owner.get("id"), item.get("postTime"),
@@ -397,12 +410,13 @@ def published(api, data, now):
     return found
 
 
-def end_hold(store, api, now, kept=()):
-    """The comparison is finished. What is already public, or stays by Hank's choice, fills its slot for good."""
+def settle(store, api, now, kept=()):
+    """Every waiting post is known, or kept by Hank. What is public already, or kept, fills its slot for good."""
     data = store.data
-    out = filled(data, published(api, data, now))
+    out = filled(data, published(api, data, now), now)
     data["posts"].update({key: dict(row, status="published") for key, (_, row) in out.items()})
-    data["posts"].update({key: row for key, (_, row) in filled(data, kept).items()})
+    data["posts"].update({key: dict(row, kept=post.id) for key, (post, row) in filled(data, kept, now).items()})
+    data["kept"] = sorted({*data["kept"], *(post.id for post in kept)})
     data["compare"] = False
     store.save()
 

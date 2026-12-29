@@ -112,7 +112,7 @@ def render(batches, earlier=()):
         f"## Week of {batches[0]['week']}",
         "",
         "**An earlier preview already handled posts of this week.** They are not part of this approval:"
-        if earlier else "Nothing of this week is in Blotato yet.",
+        if earlier else "The Mini has no earlier post of this week on record.",
         "",
         *([f"- {line}" for line in earlier] + [""] if earlier else []),
         "To schedule every post below in Blotato, comment exactly this line:",
@@ -130,7 +130,8 @@ def render(batches, earlier=()):
         "",
         "**To stop the week, close this issue.** At the Mini's next check, nothing more of this week is scheduled, and "
         "every post of it that still waits in Blotato is deleted: both brands, also from an earlier preview. One email "
-        "for each brand confirms it. If none comes within 30 minutes, delete the posts in Blotato's calendar yourself. "
+        "for each brand confirms it. If none comes within 30 minutes, delete the posts in Blotato's calendar yourself. If "
+        "it says NOT CONFIRMED, delete the posts it lists there. "
         "Leave the issue open as long as the posts should go out. Editing its text stops nothing, but an edited preview "
         "cannot be approved any more. For another version, ask for a new preview.",
         "",
