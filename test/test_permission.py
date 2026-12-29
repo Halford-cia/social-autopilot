@@ -102,8 +102,8 @@ class Sweep(Mini):
         self.assertEqual(len(self.web.schedules), 32)
         self.assertLessEqual(self.eden, set(self.web.schedules))
         self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"withdrawn"})
-        self.assertEqual(self.subjects(), ["Social · posts with a withdrawn photo"])
-        self.assertEqual(self.mail[0][2].count("Deleted: 2026-12-03"), 3)
+        self.assertEqual(self.subjects(), ["Acacia Roofing · posts with a withdrawn photo"])
+        self.assertEqual(self.mail[0][2].count("Deleted: Acacia Roofing A4 · 2026-12-03"), 3)
         self.tick()
         self.assertEqual((len(self.deletes()), len(self.mail)), (3, 1))
 
@@ -137,9 +137,9 @@ class Sweep(Mini):
         self.assertTrue(self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT)))
         self.assertEqual(len(self.deletes()), 2)
         body = self.mail[0][2]
-        self.assertEqual(body.count("ALREADY PUBLISHED, remove it on the platform: 2026-11-30"), 3)
+        self.assertEqual(body.count("ALREADY PUBLISHED, remove it on the platform: Acacia Roofing A1 · 2026-11-30"), 3)
         self.assertEqual(body.count("Deleted: "), 2)
-        self.assertIn("ALREADY PUBLISHED, remove it on the platform: 2026-12-01 · facebook", body)
+        self.assertIn("ALREADY PUBLISHED, remove it on the platform: Acacia Roofing A2 · 2026-12-01 · facebook", body)
         self.assertEqual(self.data["posts"]["acacia/2026-12-01/facebook"]["status"], "published")
 
     def test_posts_hank_already_deleted_are_not_an_alarm(self):
@@ -190,7 +190,7 @@ class Sweep(Mini):
         self.web.fail.clear()
         self.assertTrue(self.tick())
         self.assertEqual(len(self.web.schedules), 32)
-        self.assertIn("Deleted: 2026-12-03", self.mail[-1][2])
+        self.assertIn("Deleted: Acacia Roofing A4 · 2026-12-03", self.mail[-1][2])
 
     def test_a_deleted_job_counts_as_withdrawn(self):
         del self.web.labels["706"]
@@ -248,7 +248,7 @@ class Sweep(Mini):
                 self.assertFalse(doomed & set(self.web.schedules))
                 self.assertEqual(len(self.web.schedules), 32 if labels else 29)
                 self.assertIn("moved to another job", self.mail[0][2])
-                self.assertEqual(self.mail[0][2].count("Deleted: 2026-12-01"), 3)
+                self.assertEqual(self.mail[0][2].count("Deleted: Acacia Roofing A2 · 2026-12-01"), 3)
 
     def test_a_photo_changed_or_not_found_since_the_approval_comes_down(self):
         self.web.photos["101"].update(hash="new")
@@ -265,7 +265,7 @@ class Sweep(Mini):
         self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
         self.assertEqual(len(self.web.schedules), 32)  # job 704 only
         body = next(m[2] for m in self.mail if "not finished" in m[1])
-        self.assertIn("NOT CHECKED: 2026-12-02 · CompanyCam photo 103 from job 703", body)
+        self.assertIn("NOT CHECKED: Acacia Roofing A3 · 2026-12-02 · CompanyCam photo 103 from job 703", body)
         self.assertNotIn("photo 104", body)
         count = len(self.mail)
         self.tick()

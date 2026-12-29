@@ -1,6 +1,7 @@
 """Draft, one preview, one approval, scheduled in Blotato."""
 
 import json
+import re
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ class BeforeApproval(Mini):
             self.assertIn(path, body)
         for day in self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"]:
             self.assertNotIn(f"job {day['photo']['source']['project_id']}", body)
-        self.assertEqual(self.subjects(), ["Social · week of 2026-11-30 · Stay Eden + Acacia Roofing · ready to approve"])
+        self.assertEqual(self.subjects(), ["Stay Eden + Acacia Roofing · week of 2026-11-30 is ready to approve"])
         for _ in range(3):
             self.tick(self.now + timedelta(hours=3))
         self.assert_nothing_in_blotato()
@@ -39,36 +40,53 @@ class BeforeApproval(Mini):
     def test_only_hanks_own_unedited_exact_line_approves(self):
         self.tick()
         good = "/approve " + self.code()
-        for body, more in [
-            (good, {"user": 99}),
-            (good, {"edited": True}),
-            (good, {"edited": None}),
-            ("/approve 000000000000", {}),
-            (good + " please", {}),
-            (good + " drop", {}),
-            (good + " drop A9", {}),
-            (good + " drop E1-gbp", {}),
-            (good + " drop A1-", {}),
-            ("looks good " + good, {}),
-        ]:
+        wrong = [(good, {"edited": True}), (good, {"edited": None})] + [(line, {}) for line in (
+            "/approve 000000000000", "/approve", good.upper(), good[1:], good[:-1], good + "0", good + " please",
+            good + ".", good.replace(" ", "  "), good.replace(" ", "\u00a0"), "`" + good + "`", "looks good " + good,
+            good + "\n" + good, good + "\nthanks", "A2",
+            good + " drop", good + " drop A9", good + " drop A2 A9", good + " drop a2", good + " Drop A2", good + " drop: A2",
+            good + " drop A2, A3", good + " drop  A2", good + " drop A2  A3", good + " drop A2 and A3", good + " drop A2-A4",
+            good + " drop A2-fb", good + " drop A2\u2013fb", good + " drop A2 -fb", good + " drop A2 fb",
+            good + " drop A1-", good + "drop A2", good + " \u2013 drop A2", good + " drop A2 drop A3", good + " skip A2")]
+        for body, more in [(good, {"user": 99}), *wrong]:
             with self.subTest(body=body, more=more):
                 self.repo.comments.clear()
+                self.mail.clear()
                 self.comment(body, **more)
                 self.tick()
+                self.tick()
                 self.assertEqual(self.data["previews"][0]["state"], "open")
+                # Hank hears about each refused comment once, with the exact line on a line of its own.
+                self.assertEqual(len(self.mail), "user" not in more)
+                for mail in self.mail:
+                    self.assertIn("was not used", mail[1])
+                    lines = mail[2].split("\n")
+                    self.assertIn(good, lines)
+                    self.assertEqual(good + " drop A2" in lines, bool(re.search(r"\bA2\b(?!.*A[34])", body, re.I)))
         self.assert_nothing_in_blotato()
-        # Hank hears about each refused line, once each.
-        refused = [s for s in self.subjects() if "was not used" in s]
-        self.assertEqual(len(refused), 8)
-        self.tick()
-        self.assertEqual(len([s for s in self.subjects() if "was not used" in s]), 8)
 
-    def test_the_latest_line_decides(self):
+    def test_the_lines_in_the_email_work_as_they_stand(self):
+        self.tick()
+        self.comment(f"/approve {self.code()} drop A2\u2013fb e5")
+        self.tick()
+        self.assert_nothing_in_blotato()
+        line = next(x for x in self.mail[-1][2].split("\n") if " drop " in x)
+        self.assertEqual(line, f"/approve {self.code()} drop E5 A2")
+        self.comment(line + "\n")  # a line break at the end is all a phone may add
+        self.tick()
+        self.assertEqual(len(self.web.sent), 35 - 2 - 3)
+
+    def test_the_latest_comment_decides_until_one_is_used(self):
         self.tick()
         self.comment("/approve " + self.code())
-        self.comment("/approve " + self.code() + " drop A8")  # A8 does not exist
-        self.tick()
+        for later in (" drop A8", None):  # A8 does not exist; and any other words, such as "wait"
+            self.comment("wait" if later is None else "/approve " + self.code() + later)
+            self.tick()
+            self.assertIn("was not used", self.mail[-1][1])
         self.assert_nothing_in_blotato()
+        self.comment("/approve " + self.code() + " drop A2")
+        self.tick()
+        self.assertEqual(len(self.web.sent), 32)
 
     def test_a_closed_or_edited_preview_approves_nothing(self):
         self.tick()
@@ -77,13 +95,13 @@ class BeforeApproval(Mini):
             self.repo.bodies[1] = body
             self.tick()
         self.assert_nothing_in_blotato()
-        self.assertEqual(len([s for s in self.subjects() if "is cancelled" in s]), 1)
+        self.assertEqual(len([s for s in self.subjects() if "is cancelled" in s]), 2)  # one per brand
         self.assertEqual(self.repo.closed, {1})
 
     def test_an_unapproved_week_expires(self):
         self.tick()
         self.tick(datetime(2026, 12, 7, 0, 5, tzinfo=CT))
-        self.assertEqual(self.data["previews"][0]["state"], "expired")
+        self.assertEqual(self.data["previews"][0]["state"], "over")
         self.comment("/approve " + self.code())
         self.tick()
         self.assert_nothing_in_blotato()
@@ -112,18 +130,35 @@ class Approval(Mini):
         self.assertIn("Acacia Roofing: 21 posts", self.mail[-1][2])
         self.assertIn(f"remove {self.code()} A1", self.mail[-1][2])
 
-    def test_approval_is_used_once_but_a_later_drop_still_takes_posts_out(self):
+    def test_an_approval_is_final_and_every_later_change_is_answered(self):
         self.approved()
-        self.comment("/approve " + self.code() + " drop A1 E2-fb")
-        for hours in (1, 2, 30, 60):
-            self.tick(SUNDAY + timedelta(hours=hours))
-        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (35, 31))
-        self.assertEqual(set(self.statuses("acacia/2026-11-30").values()), {"dropped"})
-        about = [m[2] for m in self.mail if "posts you left out" in m[1]]
-        self.assertEqual((len(about), about[0].count("Deleted: ")), (1, 4))
+        self.mail.clear()
+        first = dict(self.repo.comments[1][0])
+        for change in (lambda: self.comment("/approve " + self.code() + " drop A1 E2"),
+                       lambda: self.repo.comments[1].pop(),  # back to what was used: nothing to say
+                       lambda: self.repo.comments[1][0].update(body=first["body"] + " drop A2", edited=True),
+                       lambda: self.repo.comments[1].clear()):
+            change()
+            self.tick(self.now + timedelta(hours=1))
+            self.tick()
+        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (35, 35))
+        self.assertEqual(len(self.mail), 3)
+        for mail in self.mail:
+            self.assertIn("is approved, and your comment changed nothing", mail[1])
+            self.assertIn("close the preview's issue: https://github.example.invalid/owner/ops/issues/1", mail[2])
+
+    def test_deleting_the_used_line_is_answered_also_after_a_refused_one(self):
+        self.tick()
+        self.comment("/approve " + self.code() + " drop A9")
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.tick()
+        self.repo.comments[1].pop()
+        self.tick()
+        self.assertIn("your comment changed nothing", self.mail[-1][1])
 
     def test_a_dropped_post_is_never_scheduled_or_uploaded(self):
-        self.approved(" drop A3, e5-FB  A6-gbp")
+        self.approved(" drop A3 E5")
         times = {
             (b, d["id"]): d["time"] for b in ("acacia", "eden")
             for d in self.data["drafts"][b + "/2026-11-30"]["batch"]["days"]
@@ -134,10 +169,10 @@ class Approval(Mini):
                     if s["post"]["accountId"].startswith(brand) and s["scheduledTime"] == times[brand, post]]
 
         self.assertEqual(feeds("acacia", "A3"), [])
-        self.assertEqual(feeds("eden", "E5"), ["instagram"])
-        self.assertEqual(feeds("acacia", "A6"), ["instagram", "facebook"])
+        self.assertEqual(feeds("eden", "E5"), [])
+        self.assertEqual(feeds("acacia", "A5"), ["instagram", "facebook", "googlebusiness"])
         self.assertEqual(len(self.web.sent), 35 - 5)
-        self.assertEqual(len(self.web.uploaded), 13)
+        self.assertEqual(len(self.web.uploaded), 12)
         a3 = self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"][2]["photo"]
         path = a3["link"].split("HEAD/")[1]
         self.assertNotIn(self.repo.files[path], self.web.uploaded)
@@ -290,7 +325,7 @@ class Drafting(Mini):
         self.assertEqual(self.repo.titles, {})
         self.tick(SUNDAY.replace(hour=18))
         self.assertEqual(self.shown(), ["Social · week of 2026-11-30 · Stay Eden"])
-        self.assertIn("Social · Acacia Roofing draft needs attention", self.subjects())
+        self.assertIn("Acacia Roofing · draft needs attention", self.subjects())
         self.facts.side_effect = None  # Acacia is fixed on Monday and gets its own preview
         self.tick(SUNDAY + timedelta(days=1))
         self.assertEqual(self.shown()[1], "Social · week of 2026-11-30 · Acacia Roofing")

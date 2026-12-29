@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 from .api import RemoteError, pages
 from .media import photo_ref
-from .planner import BRANDS, CT, LABELS, caption, place
+from .planner import BRANDS, CT, LABELS, caption, named, place
 from .workflow import origin, upload_key
 
 DAY, SOON = timedelta(days=1), timedelta(minutes=15)
@@ -149,7 +149,7 @@ def sweep(store, api, now, permitted, again=()):
 
     groups = {media: rows for media, rows in groups.items() if unsettled(media, rows)}
     verdicts = {media: "held" if ties[media]["photo"] in removed else permitted(ties[media]) for media in groups}
-    lines = [f"NOT CHECKED: {ties[media]['slot'].split('/')[1]} · {name(ties[media]['photo'], ties[media]['project'])}"
+    lines = [f"NOT CHECKED: {named(ties[media]['slot'])} · {ties[media]['slot'].split('/')[1]} · {name(ties[media]['photo'], ties[media]['project'])}"
              for media in groups if verdicts[media] == "retry"]
     finished = not lines
     withdrawn = {media: rows for media, rows in groups.items() if verdicts[media] == "held"}
@@ -168,14 +168,14 @@ def sweep(store, api, now, permitted, again=()):
             api.delete("/schedules/" + quote(item.id, safe=""))
         except RemoteError:
             failed.add(item.id)  # the second look below decides, not this answer
-    left = {w.id for w in (waiting(api) if doomed else []) if w.urls & withdrawn.keys()}
+    left = {w.id: w for w in (waiting(api) if doomed else []) if w.urls & withdrawn.keys()}
 
     def title(media, platform, when=None, copy=False):
         tie = ties[media]
         when = when or tie["due"]
-        source = f"CompanyCam job {tie['project']}" if tie["project"] else "Stay Eden"
+        source = f"CompanyCam job {tie['project']} · " if tie["project"] else ""
         note = clock_time(when) if same_time(when, tie["due"]) else f"moved to {clock_time(when)}"
-        return (f"{tie['slot'].split('/')[1]} · {platform} · {source} · "
+        return (f"{named(tie['slot'])} · {tie['slot'].split('/')[1]} · {platform} · {source}"
                 + (f"a copy set for {clock_time(when)}" if copy else note))
 
     # Each calendar entry by itself: the Mini's own post and every copy.
@@ -246,7 +246,8 @@ def sweep(store, api, now, permitted, again=()):
                 lines.append(f"No longer in Blotato's calendar: {title(media, platform)}")
     if finished and left:
         finished = False
-        lines.append("NOT DELETED: a copy of a withdrawn photo is still in Blotato's calendar. Delete it there now.")
+        lines += ["NOT DELETED, delete it in Blotato's calendar now: "
+                  + title(min(w.urls & withdrawn.keys()), w.platform, w.time, copy=True) for w in left.values()]
     return lines, finished
 
 
@@ -260,46 +261,48 @@ def match(w, platform, row):
     return 2 * (row.get("media") in w.urls) + same_time(w.time, row["due"])
 
 
-def take_back(store, api, keys):
-    """Delete posts Hank left out only after they were sent. Returns lines for him.
+def take_back(store, api, rows):
+    """Delete a closed week's posts. rows: {ledger key: row}. Returns [(key, outcome, line for Hank)].
 
     Only the post with the saved ID is deleted, wherever it was moved. Its time, feed, words or photo never
     decide: without that ID in the calendar nothing is deleted, the slot stays taken, and Hank is asked to look.
+    A slot is open again once its post is surely gone.
     """
-    rows = {key: store.data["posts"][key] for key in keys}
-    before = {w.id: w for w in waiting(api)}
-    doomed, failed = {key: before[row["schedule"]] for key, row in rows.items() if row.get("schedule") in before}, set()
-    for post in doomed.values():
-        try:
-            api.delete("/schedules/" + quote(post.id, safe=""))
-        except RemoteError:
-            failed.add(post.id)  # the second look below decides, not this answer
-    left, lines = {w.id: w for w in waiting(api)} if doomed else before, []
+    data, before, found = store.data, {w.id: w for w in waiting(api)}, []
+    for row in rows.values():
+        if row.get("schedule") in before:
+            try:
+                api.delete("/schedules/" + quote(row["schedule"], safe=""))
+                row["deleted"] = True  # kept: if the second look fails, the next cycle still knows
+            except RemoteError:
+                pass  # the second look decides, not this answer
+    store.save()
+    left = {w.id: w for w in waiting(api)}
     for key, row in rows.items():
-        post, platform = doomed.get(key), key.split("/")[2]
-        label = f"{key.split('/')[1]} · {LABELS[platform]} · approved for {clock_time(row['due'])}"
+        post, platform = before.get(row.get("schedule")), key.split("/")[2]
+        label = f"{named(key)} · {LABELS[platform]} · approved for {clock_time(row['due'])}"
         if post and post.time and not same_time(post.time, row["due"]):
             label += f", moved to {clock_time(post.time)}"
-        if post and post.id in left:
-            lines.append(f"NOT DELETED, delete it in Blotato's calendar now: {label}")
-        elif post and post.id not in failed:
-            lines.append(f"Deleted: {label}")
-            row["status"] = "dropped"
+        if row.get("schedule") in left:
+            found.append((key, "NOT DELETED", f"NOT DELETED, delete it in Blotato's calendar now: {label}"))
+        elif row.get("deleted"):
+            found.append((key, "Deleted", f"Deleted: {label}"))
+            data["calendar"].pop(row["schedule"], None)
+            del data["posts"][key]
         elif (answer := outcome(api, row)) == "published":
-            lines.append(f"ALREADY PUBLISHED, remove it on the platform: {label}")
             row["status"] = "published"
         elif answer == "failed":
-            lines.append(f"Blotato could not publish it, so there is nothing to delete: {label}")
-            row["status"] = "dropped"
+            found.append((key, "failed", f"Blotato could not publish it, so there was nothing to delete: {label}"))
+            del data["posts"][key]
         else:
-            lines.append("NOT SURE, so nothing was deleted. Look for this post in Blotato's calendar and on the platform, "
-                         f"and delete it there yourself. Its slot stays taken: {label}")
+            found.append((key, "NOT SURE", "NOT SURE, so nothing was deleted. Look for this post in Blotato's calendar and "
+                          f"on the platform, and delete it there yourself. Its slot stays taken: {label}"))
             row["status"] = "uncertain"
-        lines += [f"STILL WAITING, another post with the same photo. Delete it in Blotato's calendar if you do not want "
-                  f"it: {LABELS[platform]} · {clock_time(w.time) if w.time else 'no time'}"
-                  for w in left.values() if w is not post and w.id != row.get("schedule")
-                  and w.platform == platform and row.get("media") in w.urls]
-    return lines
+        found += [(key, w.id, "STILL WAITING, another post with the same photo. Delete it in Blotato's calendar if you do "
+                   f"not want it: {named(key)} · {LABELS[platform]} · {clock_time(w.time) if w.time else 'no time'}")
+                  for w in left.values() if w.id != row.get("schedule") and w.platform == platform
+                  and row.get("media") in w.urls]
+    return found
 
 
 def strangers(data, calendar):
@@ -339,7 +342,7 @@ def filled(data, posts):
     """
     left, found = list(posts), {}
     for preview in data["previews"]:
-        dropped = preview.get("dropped", [])
+        dropped = preview.get("approval", {}).get("drop", [])
         for brand in preview["brands"] if preview["state"] in ("open", "approved") else ():
             batch = data["drafts"][f"{brand}/{preview['week']}"]["batch"]
             for day in batch["days"]:
@@ -352,7 +355,7 @@ def filled(data, posts):
                     if post and key not in data["posts"]:
                         left.remove(post)
                         photo = origin(day["photo"]["source"], address) if address in post.urls else {}
-                        status = "dropped" if [day["id"], platform] in dropped else "scheduled"
+                        status = "dropped" if day["id"] in dropped else "scheduled"
                         found[key] = post, dict(status=status, due=day["time"], to=to, **photo)
     return found
 

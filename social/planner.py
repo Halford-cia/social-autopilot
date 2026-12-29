@@ -15,14 +15,18 @@ TIMES = {
 ANCHOR = date(2026, 11, 30)
 LABELS = {"instagram": "Instagram", "facebook": "Facebook Page", "googlebusiness": "Google Business Profile"}
 FEEDS = {"eden": ("instagram", "facebook"), "acacia": ("instagram", "facebook", "googlebusiness")}
-# Post numbers and feed codes Hank types to drop something: A3 is a whole post, A3-gbp is one feed of it.
 PREFIX = {"acacia": "A", "eden": "E"}
-CODES = {"ig": "instagram", "fb": "facebook", "gbp": "googlebusiness"}
 
 
 def place(target):
     """The one ID that says where a post goes: a Page, a Google location or an Instagram account."""
     return target.get("pageId") or target.get("locationId") or target.get("accountId")
+
+
+def named(slot):
+    """The brand and post number of a ledger row or slot (brand/date…), as Hank knows it: Acacia Roofing A2."""
+    brand, day = slot.split("/")[:2]
+    return f"{BRANDS[brand]} {PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
 
 
 def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, platform: False):
@@ -103,9 +107,7 @@ def render(batches, earlier=()):
     earlier: lines about this week's posts that an earlier preview already handled."""
     token = identity(batches)
     posts = [day for batch in batches for day in batch["days"] if day["platforms"]]
-    first, last = posts[len(posts) // 4]["id"], posts[-(len(posts) // 4) - 1]
-    feed = next(code for code, p in CODES.items() if p == last["platforms"][-1])
-    last = f"{last['id']}-{feed}"
+    first, last = posts[len(posts) // 4]["id"], posts[-(len(posts) // 4) - 1]["id"]
     lines = [
         f"## Week of {batches[0]['week']}",
         "",
@@ -113,18 +115,22 @@ def render(batches, earlier=()):
         if earlier else "Nothing of this week is in Blotato yet.",
         "",
         *([f"- {line}" for line in earlier] + [""] if earlier else []),
-        "Approve once and every post below is scheduled in Blotato. After that, edit or delete posts in its calendar.",
-        "",
-        "To approve the week, comment this line:",
+        "To schedule every post below in Blotato, comment exactly this line:",
         "",
         "```",
         f"/approve {token}",
         "```",
         "",
-        f"To leave posts out, add them to the end of that line. For example, ` drop {first} {last}` leaves out "
-        f"{first} on every feed and the other post on one feed only (`-ig`, `-fb`, `-gbp`).",
+        f"To leave posts out, add them to the end of that line before you comment it. For example, ` drop {first} {last}` "
+        "leaves out these two on every feed. With any other character, spelling or feed name nothing is scheduled, and "
+        "an email shows the exact line.",
         "",
-        "Closing this issue or editing its text cancels the preview for good.",
+        "**An approval is used once and is final.** No later comment changes it, and deleting or editing a comment stops "
+        "nothing. To change the words or time of one post, or to delete it, use Blotato's calendar.",
+        "",
+        "**To stop the week, close this issue.** Nothing more of it is scheduled, and its posts still waiting in Blotato "
+        "are deleted at the Mini's next check. For another version, then ask for a new preview. So leave the issue open "
+        "as long as the posts should go out. Editing its text does the same as closing it.",
         "",
     ]
     for batch in batches:

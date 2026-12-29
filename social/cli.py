@@ -131,8 +131,8 @@ def compare_calendar(api):
               "week is approved, the Mini makes them again.")
         return 1
     print("A post that fills an approved slot is not made again. If another one is a post of the week that you reworded, "
-          "first comment on its preview that it is left out (drop A2-gbp), and wait for the next cycle. Otherwise the "
-          "Mini posts it a second time.")
+          "delete it in Blotato's calendar first. The Mini makes the approved one again, and you can reword that. "
+          "Otherwise the Mini posts it a second time.")
     # The ledger is free while the question waits.
     if input("Did you make, copy or move ALL of these by hand, and do you want to keep them? Type yes: ").strip().lower() != "yes":
         print("ON HOLD: nothing new is posted. Delete the posts the Mini made in Blotato's calendar, then run this again.")

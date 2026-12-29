@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 from .api import RemoteError
 from .media import photo_ref
-from .planner import CODES, CT, caption, place, verify_copy
+from .planner import CT, caption, place, verify_copy
 
 # A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
 LEAD = timedelta(minutes=5)
@@ -16,67 +16,30 @@ REFUSED = (400, 401, 403, 404, 413, 422)
 
 
 class BadApproval(ValueError):
-    """Hank commented /approve, but not in a form that is safe to act on."""
+    """Hank's latest comment is not exactly an approval. The text says so and shows the line to paste."""
 
 
-def approve_lines(comments, owner):
-    return [
-        c for c in comments
-        if (c.get("user") or {}).get("id") == owner and str(c.get("body", "")).strip().lower().startswith("/approve")
-    ]
+def approval(comment, token, numbers):
+    """The post numbers Hank left out, from his latest comment on a preview that is not approved yet.
 
-
-def named_code(line):
-    """The preview code an /approve line carries, or None. It is looked at before anything else in the line."""
-    found = re.match(r"/approve\s+([0-9a-f]+)\b", line["body"].strip(), re.I)
-    return found and found[1].lower()
-
-
-def approval(comments, owner, token, batches):
-    """The (post id, platform) pairs Hank left out, or None without an approval.
-
-    Only Hank's own comments count, and only the latest /approve line. It must never have been edited,
-    carry this preview's code and name only posts that exist: a drop list that cannot be read
-    approves nothing, so a post meant to be left out is never scheduled.
+    It must be exactly "/approve CODE" or "/approve CODE drop A2 A5". Whatever else it says, nothing is
+    approved and nothing is guessed: the email shows the exact line instead.
     """
-    mine = approve_lines(comments, owner)
-    if not mine:
-        return None
-    if named_code(mine[-1]) != token:
-        raise BadApproval("its code is not the one of this preview, so nothing in it was used")
-    if mine[-1].get("edited") is not False:
-        raise BadApproval("the comment was edited; post a new one instead")
-    match = re.fullmatch(r"/approve\s+([0-9a-f]+)(?:\s+drop\b(.*))?", mine[-1]["body"].strip(), re.I | re.S)
-    if not match:
-        raise BadApproval("the line does not match the one in the preview")
-    if match[2] is None:
-        return set()
-    posts = {day["id"]: day["platforms"] for batch in batches for day in batch["days"]}
-    items = re.findall(r"[^\s,]+", match[2])
-    if not items:
-        raise BadApproval("no post is named after “drop”")
-    dropped = set()
-    for item in items:
-        post, dash, code = item.upper().partition("-")
-        feed = CODES.get(code.lower())
-        if post not in posts or (dash and feed not in posts[post]):
-            raise BadApproval(f"“{item[:20]}” is not a post in the preview")
-        dropped.update((post, p) for p in ([feed] if dash else posts[post]))
-    return dropped
-
-
-def left_out(comments, owner, token, batches):
-    """Every post Hank named after "drop" in any /approve line with this preview's code: older, edited and
-    unreadable lines count too. A line with another code, or without one, never counts."""
-    posts, found = {day["id"]: day["platforms"] for batch in batches for day in batch["days"]}, set()
-    for line in approve_lines(comments, owner):
-        if named_code(line) != token:
-            continue
-        _, _, named = line["body"].lower().partition("drop")
-        for post, dash, code in re.findall(r"\b([ae]\d+)\b(-?)(\w*)", named):
-            feeds = posts.get(post.upper(), [])
-            found.update((post.upper(), p) for p in feeds if not dash or p == CODES.get(code))
-    return found
+    whole, typed = f"/approve {token}", comment["body"].strip()
+    dropped = typed.removeprefix(whole + " drop ").split(" ") if typed.startswith(whole + " drop ") else []
+    if comment.get("edited") is False and (typed == whole or dropped and set(dropped) <= set(numbers)):
+        return sorted(set(dropped))
+    named = [n for n in numbers if re.search(rf"\b{n}\b", typed.upper())]
+    raise BadApproval(
+        "Your latest comment is not exactly an approval" + ("" if comment.get("edited") is False else " (it was edited)")
+        + ", so nothing was scheduled. Paste one of these lines as a new comment, with nothing else in it.\n\n"
+        + (f"To leave out {', '.join(named)} on every feed:\n\n{whole} drop {' '.join(named)}\n\n" if named else "")
+        + f"To schedule every post:\n\n{whole}\n\n"
+        + ("" if named else "To leave posts out, end that line with the word drop and their numbers, for example "
+                            f"“ drop {numbers[1]} {numbers[-2]}”.\n\n")
+        + "A post is left out on all its feeds. To leave out one feed only, approve the week, then delete that one post "
+        "in Blotato's calendar."
+    )
 
 
 def upload_key(brand, day):
@@ -135,7 +98,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             key = f"{slot}/{platform}"
             if key in posts:
                 continue
-            if (day["id"], platform) in dropped:
+            if day["id"] in dropped:
                 settle(key, day, "dropped")
             elif due - clock() < LEAD:
                 settle(key, day, "missed")

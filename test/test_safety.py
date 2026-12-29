@@ -95,9 +95,8 @@ class Cancelled(CommandLine):
         self.web.fail.clear()
         self.repo.bodies[1] = ""
         self.tick()
-        self.assertEqual(len(self.web.sent), 32)
+        self.assertEqual((len(self.web.sent), self.web.schedules), (32, {}))
         self.assertEqual(self.data["previews"][0]["state"], "cancelled")
-        self.assertIn("32 of its posts are already in Blotato", self.mail[-1][2])
 
     def test_a_code_update_that_changes_the_wording_needs_a_new_preview(self):
         self.tick()
@@ -108,6 +107,16 @@ class Cancelled(CommandLine):
         self.assertEqual(self.data["previews"][0]["state"], "cancelled")
         self.tick()
         self.assertEqual(self.web.sent, [])
+
+    def test_a_code_update_takes_nothing_down_that_hank_did_not_close(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.web.fail["GET", "/v2/projects/703"] = 503
+        self.tick()
+        with patch("social.planner.BOOK", "https://example.org/new"):
+            self.tick()
+        self.assertEqual((self.data["previews"][0]["state"], len(self.web.schedules)), ("cancelled", 32))
+        self.assertIn("18 of the week's posts are already in Blotato", self.mail[-1][2])
 
 
 class NewPreview(CommandLine):
@@ -228,7 +237,7 @@ class Withdrawn(CommandLine):
         before = len(self.web.calls)
         code, text = self.cli("remove", self.code().upper(), "a4")
         self.assertEqual(code, 0)
-        self.assertEqual(text.count("Deleted: 2026-12-03"), 3)
+        self.assertEqual(text.count("Deleted: Acacia Roofing A4 · 2026-12-03"), 3)
         self.assertIn("CONFIRMED", text)
         self.assertFalse(doomed & set(self.web.schedules))
         self.assertEqual(len(self.web.schedules), 32)
@@ -319,12 +328,16 @@ class ManualSweep(CommandLine):
 class RightPhoto(CommandLine):
     """A replacement preview reuses the post numbers for other photos."""
 
-    def replaced(self, drop=""):
+    def replaced(self, held=None):
         """Sunday's preview, then a new one on Monday after A1's slot: every later photo moves one number."""
         self.tick()
-        if drop:
-            self.comment(f"/approve {self.code()} drop {drop}")
+        if held:
+            self.comment("/approve " + self.code())
             self.tick()
+            row = self.data["posts"][held]
+            del self.web.schedules[row["schedule"]]
+            row.update(status="held")
+            self.save()
         self.now = datetime(2026, 11, 30, 10, tzinfo=CT)
         self.cli("new-preview")
         self.tick()
@@ -352,7 +365,7 @@ class RightPhoto(CommandLine):
         self.assertEqual(self.waiting_jobs().count("703"), 3)
 
     def test_a_number_shared_by_a_partly_sent_and_a_new_preview_is_refused(self):
-        self.replaced("A4-fb")
+        self.replaced("acacia/2026-12-03/facebook")
         count = len(self.web.schedules)
         self.assertEqual(self.cli("remove", "A4", answers=())[0], 1)
         self.assertEqual((len(self.web.schedules), self.data["removed"]), (count, []))
@@ -429,8 +442,8 @@ class BrokenSettings(CommandLine):
                     change(self.cfg)
                     self.cli(command)
                     self.assertEqual(len(self.web.schedules), 32)
-                    self.assertEqual(self.subjects().count("Social · config.json needs attention"), 1)
-                    self.assertIn("Social · posts with a withdrawn photo", self.subjects())
+                    self.assertEqual(self.subjects().count("Stay Eden + Acacia Roofing · config.json needs attention"), 1)
+                    self.assertIn("Acacia Roofing · posts with a withdrawn photo", self.subjects())
                     self.assertEqual({m[0] for m in self.mail}, {"operator@example.invalid"})
 
     def test_a_lost_custom_label_never_falls_back_to_another_one(self):
@@ -488,7 +501,7 @@ class BrokenSettings(CommandLine):
         self.cli("tick")
         self.cli("tick")
         self.assertEqual(len(self.web.sent), sent)
-        self.assertEqual(self.subjects().count("Social · config.json needs attention"), 1)
+        self.assertEqual(self.subjects().count("Stay Eden + Acacia Roofing · config.json needs attention"), 1)
         self.cfg["claude"]["maxTokensPerRun"] = limit
         self.tick()
         self.assertGreater(len(self.web.sent), sent)
@@ -538,7 +551,7 @@ class Published(CommandLine):
                 self.tick(datetime(2026, 12, 1, 13, tzinfo=CT))
                 body = self.mail[-1][2]
                 self.assertNotIn("copy", self.web.schedules)
-                self.assertIn("Deleted: 2026-12-01 · facebook", body)
+                self.assertIn("Deleted: Acacia Roofing A2 · 2026-12-01 · facebook", body)
                 self.assertEqual(body.count("MAY BE PUBLISHED" if lost else "ALREADY PUBLISHED"), 3)
                 self.web.fail.clear()
                 self.web.labels["702"] = ["Photo OK"]
@@ -551,7 +564,7 @@ class Published(CommandLine):
         self.web.labels["702"] = []
         self.web.status[self.data["posts"]["acacia/2026-12-01/facebook"]["id"]] = "in-progress"
         self.tick(datetime(2026, 12, 1, 10, 5, tzinfo=CT))
-        self.assertIn("MAY BE PUBLISHED, look for it on the platform: 2026-12-01 · facebook", self.mail[-1][2])
+        self.assertIn("MAY BE PUBLISHED, look for it on the platform: Acacia Roofing A2 · 2026-12-01 · facebook", self.mail[-1][2])
         self.assertEqual(self.mail[-1][2].count("Deleted: "), 3)
 
     def test_a_published_copy_is_named_while_the_original_still_waits(self):
@@ -563,7 +576,7 @@ class Published(CommandLine):
         self.tick(datetime(2026, 12, 1, 10, 30, tzinfo=CT))
         self.web.labels["702"] = []
         self.tick(datetime(2026, 12, 1, 11, tzinfo=CT))
-        body, warning = self.mail[-1][2], "2026-12-01 · facebook · CompanyCam job 702 · a copy set for Tue Dec 01, 10:00 AM CT"
+        body, warning = self.mail[-1][2], "Acacia Roofing A2 · 2026-12-01 · facebook · CompanyCam job 702 · a copy set for Tue Dec 01, 10:00 AM CT"
         self.assertEqual((body.count("Deleted: "), body.count("PUBLISHED")), (3, 1))
         self.assertIn("MAY BE PUBLISHED, look for it on the platform: " + warning, body)
         for days in (0, 9):  # and `remove` still says so later
@@ -646,7 +659,7 @@ class Published(CommandLine):
             self.web.publish(i)
         self.web.labels["702"] = []
         self.tick(datetime(2026, 12, 1, 12, 20, tzinfo=CT))
-        self.assertIn("MAY BE PUBLISHED, look for it on the platform: 2026-12-01 · googlebusiness", self.mail[-1][2])
+        self.assertIn("MAY BE PUBLISHED, look for it on the platform: Acacia Roofing A2 · 2026-12-01 · googlebusiness", self.mail[-1][2])
         self.assertEqual(self.data["posts"][key]["status"], "uncertain")
         count = len(self.mail)
         self.tick(datetime(2026, 12, 1, 12, 35, tzinfo=CT))
@@ -655,7 +668,7 @@ class Published(CommandLine):
         self.save()
         self.web.status["late"] = "published"  # Blotato answers after all
         self.tick(datetime(2026, 12, 1, 12, 50, tzinfo=CT))
-        self.assertIn("ALREADY PUBLISHED, remove it on the platform: 2026-12-01 · googlebusiness", self.mail[-1][2])
+        self.assertIn("ALREADY PUBLISHED, remove it on the platform: Acacia Roofing A2 · 2026-12-01 · googlebusiness", self.mail[-1][2])
 
     def test_a_slot_that_arrives_during_the_delete_is_not_called_deleted(self):
         doomed = self.of("acacia/2026-12-01/facebook")
@@ -701,9 +714,10 @@ class PartlySent(CommandLine):
         self.comment("/approve " + self.code(1), issue=2)
         self.tick()
         self.assertEqual(len(self.web.schedules), 35)
-        done = self.mail[-1][2]
-        self.assertIn("Stay Eden: 13 posts", done)
-        self.assertEqual(done.count("UNKNOWN"), 2)
+        for mail, brand, count in zip(self.mail[-2:], ("Stay Eden", "Acacia Roofing"), (13, 20), strict=True):
+            self.assertEqual(mail[1], f"{brand} · week of 2026-11-30 is in Blotato")
+            self.assertIn(f"{brand}: {count} posts", mail[2])
+            self.assertEqual(mail[2].count("UNKNOWN"), 1)
 
     def test_posts_already_scheduled_are_listed(self):
         self.approved(" drop A4")
@@ -749,7 +763,7 @@ class Backup(CommandLine):
         for minutes in (15, 30):  # resumed without comparing
             self.tick(SUNDAY + timedelta(hours=1, minutes=minutes))
         self.check_no_duplicates(35)
-        self.assertEqual(self.subjects().count("Social · nothing is posted until you compare the calendar"), 1)
+        self.assertEqual(self.subjects().count("Stay Eden + Acacia Roofing · nothing is posted until you compare the calendar"), 1)
         self.assertEqual(self.mail[-1][2].count("Google Business Profile"), 7)
         listed = self.listed()
         self.assertEqual((len(listed), sum("Google Business Profile" in line for line in listed)), (7, 7))
@@ -911,24 +925,25 @@ class Backup(CommandLine):
         self.tick()
         self.check_no_duplicates(35)
 
-    def test_a_reworded_post_is_kept_when_its_slot_is_left_out(self):
-        self.google_was_away()
-        kept, *others = self.google()
-        for i in others:
-            del self.web.schedules[i]
-        self.web.schedules[kept]["draft"]["content"]["text"] = "My own words"
-        self.web.schedules[kept]["scheduledAt"] = "2026-12-01T22:00:00Z"
-        self.comment(f"/approve {self.code()} drop A1-gbp")
+    def test_a_kept_post_stays_in_a_slot_that_was_left_out(self):
+        self.approved(" drop A1")
+        day = self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"][0]
+        again = json.loads(json.dumps(self.web.schedules[self.data["posts"]["acacia/2026-12-01/googlebusiness"]["schedule"]]))
+        again["draft"]["content"] = dict(text=day["text"] + " Learn more at acaciaroofs.com.", mediaUrls=[])
+        self.web.schedules["mine"] = dict(again, sid="mine")
+        backup = self.back_up()
         self.tick()
+        self.restore(backup)
         self.assertEqual(self.cli("compare")[0], 0)
         self.tick()
         self.tick()
-        self.assertIn(kept, self.web.schedules)
-        self.assertEqual(len(self.google()), 7)
+        self.assertIn("mine", self.web.schedules)
+        self.assertEqual((len(self.web.sent), self.statuses("acacia/2026-11-30/googlebusiness")),
+                         (32, {"acacia/2026-11-30/googlebusiness": "dropped"}))
 
 
 class OnHold(CommandLine):
-    """First start with a post made by hand in the calendar: the approval waits, and can still be corrected."""
+    """First start with a post made by hand in the calendar: the approval waits. Only closing the issue stops it."""
 
     def setUp(self):
         super().setUp()
@@ -938,58 +953,22 @@ class OnHold(CommandLine):
         self.tick()
         self.comment("/approve " + self.code())
         self.tick(SUNDAY + timedelta(minutes=15))
+        self.mail.clear()
 
-    def test_a_correction_while_nothing_was_sent_is_used(self):
-        self.assertIn("a new /approve comment on the preview still replaces", str(self.mail))
+    def test_a_second_line_is_answered_and_not_used(self):
         self.comment(f"/approve {self.code()} drop A2")
-        self.tick(SUNDAY + timedelta(hours=2))
-        self.assertEqual(self.web.sent, [])
+        self.tick(SUNDAY + timedelta(hours=1))
+        self.assertIn("your comment changed nothing", self.mail[-1][1])
         self.assertEqual(self.cli("compare")[0], 0)
-        self.tick()
-        self.assertEqual((len(self.web.sent), set(self.statuses("acacia/2026-12-01").values())), (32, {"dropped"}))
-
-    def test_what_any_line_left_out_stays_out(self):
-        self.comment(f"/approve {self.code()} drop A2 A99")  # unreadable, but A2 is clear
-        self.tick()
-        self.comment(f"/approve {self.code()} drop E1", edited=True)
-        self.comment(f"/approve {self.code()} drop A3-gbp")
-        self.tick()
-        self.repo.comments[1].clear()  # and also when a line is deleted
-        self.comment(f"/approve {self.code()}")
-        del self.web.schedules["mine"]
-        self.tick(SUNDAY + timedelta(hours=5))
-        self.assertEqual(len(self.web.sent), 35 - 3 - 2 - 1)
-
-    def test_an_unreadable_correction_or_a_deleted_approval_schedules_nothing(self):
-        del self.web.schedules["mine"]
-        self.comment(f"/approve {self.code()} drop A99")
-        self.tick()
-        self.assertEqual(self.web.sent, [])
-        self.repo.comments[1].clear()
-        self.tick()
-        self.assertEqual(self.web.sent, [])
-        self.assertIn("the comment is gone", self.mail[-1][2])
-        self.comment(f"/approve {self.code()}")
         self.tick()
         self.assertEqual(len(self.web.sent), 35)
 
-
-class LeftOutLater(CommandLine):
-    def test_a_post_without_a_photo_and_one_that_cannot_be_deleted(self):
-        self.web.labels, self.eden_file = {}, b"eden file"
-        self.approved()
-        count = len(self.web.schedules)
-        self.comment(f"/approve {self.code()} drop A3-fb")
-        self.web.fail["DELETE", "/v2/schedules"] = 503
-        self.tick()
-        self.assertIn("NOT DELETED, delete it in Blotato's calendar now: 2026-12-02 · Facebook Page", self.mail[-1][2])
-        mails = len(self.mail)
-        self.tick()
-        self.assertEqual(len(self.mail), mails)
-        self.web.fail.clear()
-        self.tick()  # tried again until it is gone
-        self.assertEqual(len(self.web.schedules), count - 1)
-        self.assertIn("Deleted: 2026-12-02 · Facebook Page", self.mail[-1][2])
+    def test_closing_the_issue_stops_it(self):
+        self.repo.bodies[1] = ""
+        self.tick(SUNDAY + timedelta(hours=1))
+        del self.web.schedules["mine"]
+        self.tick(SUNDAY + timedelta(hours=5))
+        self.assertEqual(self.web.sent, [])
 
 
 class TwoPhotos(CommandLine):
@@ -1145,7 +1124,7 @@ class Accounts(CommandLine):
         self.approved()
         self.assertEqual(self.web.to("instagram"), [])
         self.assertEqual(len(self.web.to("facebook")), 14)
-        self.assertIn("Social · Stay Eden · Instagram is not the account named in config.json", self.subjects())
+        self.assertIn("Stay Eden · Instagram is not the account named in config.json", self.subjects())
 
     def test_spaces_capitals_and_the_at_sign_make_no_difference(self):
         self.cfg["brands"]["eden"]["targets"]["facebook"]["name"] = "EDEN  Facebook "

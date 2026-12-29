@@ -83,9 +83,9 @@ class Issues:
         REST comments expose no editor, so moderators' edits are read from GraphQL. A comment counts
         as unedited only when GitHub reports no edit time, no editor and no creation edit. The bot
         never edits an issue's text, so the body is returned only under the same test: an edited
-        preview (or one whose edit state GitHub does not report) reads as empty, and so does an issue
-        that is closed or was ever closed. The caller then cancels the preview for good. A read that
-        fails raises instead, and is tried again.
+        preview reads as empty, and so does an issue that is closed or was ever closed. The caller then
+        takes the week down. So a read that fails, does not report all of this, or finds an issue that
+        this login did not write raises instead, and is tried again.
         """
         owner, name = self.base.split("/")[1:3]
         comments, cursor, body = [], None, ""
@@ -97,9 +97,12 @@ class Issues:
             if data.get("errors"):
                 raise RuntimeError("GitHub operation failed")
             issue = data["data"]["repository"]["issue"]
-            if (issue.get("author") or {}).get("databaseId") != self.actor or issue["state"] != "OPEN":
-                return "", []
-            if not unedited(issue) or (issue.get("timelineItems") or {}).get("nodes") != []:
+            if (issue.get("author") or {}).get("databaseId") != self.actor:
+                raise RuntimeError("The preview was not written by this GitHub login")
+            closings = issue["timelineItems"]["nodes"]
+            if {"lastEditedAt", "editor", "includesCreatedEdit"} - issue.keys():
+                raise RuntimeError("GitHub did not report the edits")
+            if issue["state"] != "OPEN" or closings or not unedited(issue):
                 return "", []
             body = issue["body"]
             block = issue["comments"]

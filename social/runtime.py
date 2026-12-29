@@ -19,7 +19,7 @@ from .media import media_picker, photo_ref, recheck_company, recheck_repo
 from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
 from .sweep import OPEN, end_hold, listed, observe, strangers, sweep, take_back, waiting
-from .workflow import LEAD, BadApproval, approval, approve_lines, close_out, left_out, named_code, schedule
+from .workflow import LEAD, BadApproval, approval, close_out, schedule
 from .writing import write_week
 
 LEDGER = {
@@ -39,6 +39,11 @@ LEDGER = {
     "inboxSince": {},
     "inboxSeen": {},
 }
+
+
+def fingerprint(comments):
+    """Changes when a comment is added, edited or deleted."""
+    return hashlib.sha256(json.dumps([[c["id"], c["body"], c.get("edited")] for c in comments]).encode()).hexdigest()[:16]
 
 
 # The name of the ledger's last save, kept apart from the ledger. Backups leave Caches out, so a restored
@@ -63,6 +68,10 @@ class State:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             saved = json.loads(self.file.read_text()) if self.file.exists() else {}
             self.data = json.loads(json.dumps(LEDGER)) | saved
+            for key, row in self.data["posts"].items():  # an earlier version kept these only in the row
+                if row.get("media") and row["media"] not in self.data["ties"]:
+                    self.data["ties"][row["media"]] = dict({k: row[k] for k in ("media", "project", "photo", "version")},
+                                                           slot=key.rsplit("/", 1)[0], due=row["due"])
             if not MARK.exists() or MARK.read_text() != self.data.get("save"):
                 self.data["compare"] = True
         except BaseException:
@@ -273,7 +282,8 @@ class Cycle:
     def broken_settings(self):
         self.failed = True
         self.tell(
-            "Social · config.json needs attention",
+            BRANDS,
+            "config.json needs attention",
             f"The Mini cannot use its settings: {self.problem}.\n\nNothing is drafted, approved or scheduled until "
             f"config.json is corrected. {self.check_goes_on()}, and `remove` still works.",
             once=f"{self.today}/settings/{self.problem}",
@@ -290,13 +300,13 @@ class Cycle:
             self.step("approvals", self.approvals)
             self.step("weekly draft", self.weekly)
         for brand in BRANDS:
-            self.step(f"{BRANDS[brand]} inbox", self.inbox, brand)
+            self.step("inbox", self.inbox, brand, brands=[brand])
         self.step("photo cleanup", self.purge)
 
     def connect(self):
         self.issues = self.open_issues()
 
-    def step(self, name, run, *args):
+    def step(self, name, run, *args, brands=BRANDS):
         try:
             return run(*args)
         except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
@@ -304,14 +314,17 @@ class Cycle:
             status = f", HTTP {exc.status}" if getattr(exc, "status", 0) else ""
             status += f": {exc}" if isinstance(exc, MissingKey) else ""
             self.tell(
-                f"Social · {name} needs attention",
+                brands,
+                f"{name} needs attention",
                 f"The {name} step stopped ({type(exc).__name__}{status}). The Mini tries again every 15 minutes. "
-                "This email comes once a day while it lasts.",
-                once=f"{self.today}/{name}",
+                "This email comes once a day while it lasts. If a post must not go out meanwhile, delete it in "
+                "Blotato's calendar.",
+                once="/".join([str(self.today), *brands, name]),
             )
 
-    def tell(self, subject, body, once=None):
-        queue_email(self.store, subject, body, once=once)
+    def tell(self, brands, subject, body, once=None):
+        """The subject starts with the brand. Only what both brands share, such as the approval, names both."""
+        queue_email(self.store, " + ".join(BRANDS[b] for b in brands) + " · " + subject, body, once=once)
 
     def compare(self):
         """After a restored backup the calendar can hold posts the ledger does not know."""
@@ -319,12 +332,12 @@ class Cycle:
             return
         if found := strangers(self.store.data, waiting(self.api)):
             self.tell(
-                "Social · nothing is posted until you compare the calendar",
+                BRANDS,
+                "nothing is posted until you compare the calendar",
                 "The ledger is new or came from a backup, and these posts wait in Blotato without being in it:\n\n"
                 + "\n".join(listed(self.store.data, found)) + "\n\nDelete the ones the Mini made in Blotato's calendar: it "
                 f"makes them again if their week is approved. To keep the rest, run this on the Mini:\n{CLI} compare\n\n"
-                "The hold also ends by itself once none of them waits any more. Until it ends nothing is posted, and a "
-                "new /approve comment on the preview still replaces the one before.",
+                "The hold also ends by itself once none of them waits any more. Until it ends nothing is posted.",
                 once=f"{self.today}/compare",
             )
             return
@@ -335,7 +348,8 @@ class Cycle:
             resolved, problems = check_destinations(brand, self.cfg, self.api)
             for platform, problem in problems:
                 self.tell(
-                    f"Social · {BRANDS[brand]} · {LABELS[platform]} is {problem}",
+                    [brand],
+                    f"{LABELS[platform]} is {problem}",
                     "Nothing new is scheduled there until it is fixed. Check the connection in Blotato, and the ID and "
                     f"name in config.json. `{CLI} check-accounts` shows both.",
                     once=f"{self.today}/{brand}/{platform}",
@@ -368,26 +382,31 @@ class Cycle:
             # Nothing may count as told while the email that tells it does not exist.
             data["posts"], data["calendar"], data["made"] = json.loads(before)
             raise
-        mailed, unchecked = data["mailed"], [line for line in lines if line.startswith("NOT CHECKED")]
-        news = [line for line in lines if line not in unchecked]
-        if any(f"{today}/{line}" not in mailed for line in news):
-            mailed.update({f"{today}/{line}": True for line in news})
-            self.tell(
-                "Social · posts with a withdrawn photo",
-                f"The CompanyCam job no longer carries the “{self.label}” label, or the photo was moved to another job, "
-                "changed or deleted in CompanyCam after you approved it, or you removed it:\n\n" + "\n".join(news),
-            )
+        mailed = data["mailed"]
+        for brand in BRANDS:
+            about = [line for line in lines if f": {BRANDS[brand]} " in line]
+            unchecked = [line for line in about if line.startswith("NOT CHECKED")]
+            news = [line for line in about if line not in unchecked]
+            if any(f"{today}/{line}" not in mailed for line in news):
+                mailed.update({f"{today}/{line}": True for line in news})
+                self.tell(
+                    [brand],
+                    "posts with a withdrawn photo",
+                    (f"The CompanyCam job no longer carries the “{self.label}” label, or the photo was moved to another "
+                     "job, changed or deleted in CompanyCam after you approved it, or you removed it"
+                     if brand == "acacia" else "You removed these photos") + ":\n\n" + "\n".join(news),
+                )
+            if not manual and any(line.startswith("NOT ") for line in about):  # a manual check reports in the terminal
+                self.tell(
+                    [brand],
+                    "photo permission sweep is not finished",
+                    "The Mini could not confirm every photo's permission or remove every withdrawn post. It tries again every "
+                    "15 minutes. If the next post must not go out, delete it in Blotato's calendar."
+                    + ("\n\nCheck these photos in CompanyCam yourself:\n\n" + "\n".join(unchecked) if unchecked else ""),
+                    once="/".join([today, brand, "sweep", *unchecked]),
+                )
         self.store.save()
-        if finished or manual:  # a manual check reports in the terminal: it does not repeat by itself
-            return lines, finished
-        self.failed = True
-        self.tell(
-            "Acacia · photo permission sweep is not finished",
-            "The Mini could not confirm every job's permission or remove every withdrawn post. It tries again every "
-            "15 minutes. If the next post must not go out, delete it in Blotato's calendar."
-            + ("\n\nCheck these photos in CompanyCam yourself:\n\n" + "\n".join(unchecked) if unchecked else ""),
-            once="/".join([today, "sweep", *unchecked]),
-        )
+        self.failed = self.failed or not (finished or manual)
         return lines, finished
 
     def recheck(self, source):
@@ -409,9 +428,10 @@ class Cycle:
         if verdict == "retry":
             self.failed = True
             self.tell(
-                "Social · a photo could not be checked",
+                [brand := "acacia" if source["kind"] == "companycam" else "eden"],
+                "a photo could not be checked",
                 "Its approved posts wait and are tried again every 15 minutes until their time.",
-                once=f"{self.today}/recheck",
+                once=f"{self.today}/{brand}/recheck",
             )
         return verdict
 
@@ -423,125 +443,123 @@ class Cycle:
     def approvals(self):
         for preview in self.store.data["previews"]:
             if preview["state"] in ("open", "approved", "done"):
-                self.step("approval", self.read_approval, preview)
-            if preview["state"] in ("cancelled", "replaced") and "issue" in preview and "shut" not in preview:
-                self.step("approval", self.shut, preview)
+                self.step(f"approval of {preview['week']}", self.read_preview, preview, brands=preview["brands"])
+            if preview["state"] in ("cancelled", "replaced") and "shut" not in preview:
+                self.step(f"closed preview of {preview['week']}", self.end, preview, brands=preview["brands"])
 
-    def read_approval(self, preview):
-        """One look at the issue per cycle until the week is over: a post can be left out at any time.
+    def rows(self, preview):
+        """The week's posts that went to Blotato, or may have, also under an earlier preview of that week."""
+        return {key: row for key, row in self.store.data["posts"].items() if row["status"] in OPEN
+                and in_week(key, preview["week"]) and key.split("/")[0] in preview["brands"]}
+
+    def read_preview(self, preview):
+        """One look at the issue per cycle, until the week is over and none of its posts waits any more.
         A failed look raises and is tried again; a closed or edited issue ends the preview for good."""
         batches = self.batches(preview)
         if max(map(last_slot, batches)) < self.clock():
             if preview["state"] == "approved":
                 self.hand_over(preview)  # reports what was missed
-            elif preview["state"] == "open":
-                preview["state"] = "expired"
+                return
+            ids = {row.get("schedule") for row in self.rows(preview).values()} - {None}
+            if not ids or not ids & {w.id for w in waiting(self.api)}:
+                preview["state"] = "over"
                 self.store.save()
-            return
-        if preview["state"] == "done":
-            self.read_comments(preview, batches, self.issues.read(preview["issue"])[1])
-            return
-        if identity(batches) != preview["code"]:
-            self.cancel(preview, "The tool was updated and its wording is no longer what the preview shows.")
-            return
+                return
         self.open_preview(preview)
         body, comments = self.issues.read(preview["issue"])
-        if body != preview["body"]:
-            self.cancel(preview, "Its GitHub issue was closed or edited.")
+        closed = body != preview["body"]
+        if closed or preview["state"] != "done" and identity(batches) != preview["code"]:
+            preview.update(state="cancelled", down=closed)
+            self.store.save()
             return
-        if self.read_comments(preview, batches, comments):
+        mine = [c for c in comments if (c.get("user") or {}).get("id") == self.cfg["approverId"]]
+        if preview["state"] == "open" and mine:
+            self.approve(preview, batches, mine)
+        elif "approval" in preview:
+            self.too_late(preview, mine)
+        if preview["state"] == "approved":
             self.hand_over(preview)
 
-    def cancel(self, preview, why):
-        rows = self.store.data["posts"]
-        sent = sum(
-            rows.get(f"{b['brand']}/{day['time'][:10]}/{p}", {}).get("status") in ("scheduled", "uncertain")
-            for b in self.batches(preview) for day in b["days"] for p in day["platforms"]
-        )
-        preview["state"] = "cancelled"  # saved together with the email, before the email goes out
-        self.tell(
-            f"Social · the preview for {preview['week']} is cancelled",
-            why + " Nothing more from it will be scheduled. It can never be used again, even if it is reopened.\n\n"
-            + (f"{sent} of its posts are already in Blotato, or may be, and stay there. Delete them in its calendar if they "
-               "must not go out.\n\n" if sent else "")
-            + f"For a new preview of that week, run this on the Mini:\n{CLI} new-preview --week {preview['week']}",
-            once=f"{preview['code']}/cancelled",
-        )
+    def approve(self, preview, batches, mine):
+        """Hank's latest comment is an approval or it is not. Once one is used, no comment counts any more."""
+        try:
+            drop = approval(mine[-1], preview["code"], [day["id"] for batch in batches for day in batch["days"]])
+        except BadApproval as exc:
+            self.tell(
+                preview["brands"],
+                f"your comment on the week of {preview['week']} was not used",
+                f"{exc}\n\nThe preview: {self.issues.link(preview['issue'])}",
+                once=f"{preview['code']}/{fingerprint(mine[-1:])}",
+            )
+            return
+        preview.update(state="approved", approval=dict(drop=drop, seen=fingerprint(mine)))
+        self.store.save()
 
-    def shut(self, preview):
-        self.issues.close(preview["issue"])
+    def too_late(self, preview, mine):
+        if fingerprint(mine) != preview["approval"]["seen"]:
+            self.tell(
+                preview["brands"],
+                f"the week of {preview['week']} is approved, and your comment changed nothing",
+                "An approval is final. What you wrote, edited or deleted on the preview since then has no effect: the posts "
+                "you approved still go out.\n\n"
+                f"To stop them, close the preview's issue: {self.issues.link(preview['issue'])}\n"
+                "At its next check the Mini then deletes the week's posts that still wait in Blotato. For another version, "
+                f"run this on the Mini after that:\n{CLI} new-preview --week {preview['week']}\n\n"
+                "To change or delete one post, use Blotato's calendar: https://my.blotato.com",
+                once=f"{preview['code']}/late/{fingerprint(mine)}",
+            )
+
+    def end(self, preview):
+        """A cancelled or replaced preview. If its issue was closed, the week's waiting posts come out of Blotato's
+        calendar, by their saved IDs. This repeats until none is left there."""
+        if "down" not in preview:  # replaced: was it closed first? Asked before the Mini closes it itself
+            preview["down"] = "issue" in preview and self.issues.read(preview["issue"])[0] != preview["body"]
+            self.store.save()
+        rows = self.rows(preview)
+        found = take_back(self.store, self.api, rows) if preview["down"] and rows else []
+        for brand in preview["brands"] if preview["down"] or preview["state"] == "cancelled" else ():
+            self.tell_end(preview, brand, [f for f in found if f[0].startswith(brand + "/")])
+        self.store.save()
+        if any(outcome == "NOT DELETED" for _, outcome, _ in found):
+            self.failed = True
+            return
+        if "issue" in preview:
+            self.issues.close(preview["issue"])
         preview["shut"] = True
         self.store.save()
 
-    def read_comments(self, preview, batches, comments):
-        """Whether the latest line approves now. It is read again in every cycle, so nothing is final while
-        posts wait. What any line leaves out stays out, also if another line replaces it.
+    def tell_end(self, preview, brand, found):
+        """One email per brand, and another only if a post has news. Each post and outcome is remembered by itself."""
+        code, week, mailed = preview["code"], preview["week"], self.store.data["mailed"]
+        news = {f"{code}/{key}/{outcome}": line for key, outcome, line in found}
+        news = {mark: line for mark, line in news.items() if mark not in mailed}
+        if not news and f"{code}/{brand}/cancelled" in mailed:
+            return
+        mailed.update({mark: True for mark in [*news, f"{code}/{brand}/cancelled"]})  # saved together with the email
+        rows = [row["status"] for key, row in self.store.data["posts"].items()
+                if in_week(key, week) and key.startswith(brand + "/")]
+        text = [("Its GitHub issue was closed or edited." if preview["down"] else
+                 "The tool was updated and its wording is no longer what the preview shows.")
+                + " Nothing more from this preview is scheduled. It can never be used again, even if it is reopened."]
+        if news:
+            text.append("\n".join(news.values()))
+        elif preview["down"]:
+            text.append("The Mini knows of no post of it that was waiting in Blotato.")
+        if preview["down"] and (public := rows.count("published")):
+            text.append(f"{public} of the week's posts are already public and stay. Take them down on the platform if you must.")
+        if not preview["down"] and (sent := sum(status in OPEN for status in rows)):
+            text.append(f"{sent} of the week's posts are already in Blotato, or may be, and stay there. Delete them in its "
+                        "calendar if they must not go out.")
+        text.append(f"For a new preview of that week, run this on the Mini:\n{CLI} new-preview --week {week}"
+                    if preview["state"] == "cancelled" else "The new preview you asked for comes by email.")
+        self.tell([brand], f"the week of {week} is cancelled", "\n\n".join(text))
 
-        The code comes first: a line for another week does nothing here. The newest line that was ever read is
-        remembered. If it disappears, only a line newer than that one counts, and never an older one."""
-        owner, code, lines = self.cfg["approverId"], preview["code"], []
-        weeks = {p["code"]: p for p in self.store.data["previews"] if p["week"] != preview["week"]}
-        for line in approve_lines(comments, owner):
-            if other := weeks.get(named_code(line)):
-                self.wrong_week(preview, line, other)
-            else:
-                lines.append(line)
-        read = preview.setdefault("read", [])
-        read += [line["id"] for line in lines if line["id"] not in read]
-        dropped = {tuple(d) for d in preview.get("dropped", [])} | left_out(lines, owner, code, batches)
-        preview["dropped"] = sorted(map(list, dropped))
-        self.store.save()
-        self.take_back(preview, batches, dropped)
-        try:
-            if read and (not lines or lines[-1]["id"] != read[-1]):
-                if preview["state"] == "done" or preview["state"] == "open" and not lines:
-                    return False  # nothing waits, or nothing was approved
-                raise BadApproval("the comment is gone, and an older one does not take its place")
-            approved = approval(lines, owner, code, batches) is not None
-        except BadApproval as exc:
-            line = (lines or [{}])[-1]
-            seen = hashlib.sha256(f"{line.get('body')}/{line.get('edited')}/{read[-1]}".encode()).hexdigest()
-            self.tell(
-                f"Social · your approval for {preview['week']} was not used",
-                f"Nothing more is scheduled from it: {exc}. Comment again on the preview with a new line.",
-                once=f"{preview['code']}/{seen[:16]}",
-            )
-            return False
-        if approved and preview["state"] == "open":
-            preview["state"] = "approved"
-            self.store.save()
-        return approved
-
-    def wrong_week(self, preview, line, other):
-        where = f": {self.issues.link(other['issue'])}" if "issue" in other else "."
-        self.tell(
-            f"Social · your comment on the week of {preview['week']} did nothing",
-            f"Its code belongs to the preview for the week of {other['week']}. Nothing was approved, left out or deleted, "
-            f"in either week. If you meant that week, comment the line on its own preview{where}",
-            once=f"{preview['code']}/{line['id']}/wrong week",
-        )
-
-    def take_back(self, preview, batches, dropped):
-        """Posts Hank left out after they were sent come out of Blotato's calendar again."""
-        keys = [f"{b['brand']}/{day['time'][:10]}/{p}" for b in batches for day in b["days"] for p in day["platforms"]
-                if (day["id"], p) in dropped]
-        keys = [key for key in keys if self.store.data["posts"].get(key, {}).get("status") in OPEN]
-        if keys:
-            lines, mailed = take_back(self.store, self.api, keys), self.store.data["mailed"]
-            if news := [line for line in lines if f"{preview['code']}/{line}" not in mailed]:
-                mailed.update({f"{preview['code']}/{line}": True for line in news})  # saved together with the email
-                self.tell(
-                    f"Social · posts you left out of {preview['week']}",
-                    "They were already in Blotato, or may have been, when your comment was read:\n\n" + "\n".join(news),
-                )
-            self.store.save()
-
-    def earlier(self, week, own=()):
+    def earlier(self, week, brands=BRANDS, own=()):
         """What earlier previews of this week already did, unknown outcomes first."""
         groups = {}
         for key, row in self.store.data["posts"].items():
-            if in_week(key, week) and key not in own and row["status"] in EARLIER:
-                brand, day, platform = key.split("/")
+            brand, day, platform = key.split("/")
+            if brand in brands and in_week(key, week) and key not in own and row["status"] in EARLIER:
                 post = (list(EARLIER).index(row["status"]), brand, day)
                 groups.setdefault(post, (row, set()))[1].add(platform)
         lines = []
@@ -553,38 +571,44 @@ class Cycle:
         return lines
 
     def hand_over(self, preview):
-        batches = self.batches(preview)
-        done = [self.step(f"{BRANDS[b['brand']]} scheduling", self.hand_over_brand, preview, b) for b in batches]
-        self.step("calendar", self.look)
-        if not all(done):
-            return
-        preview["state"] = "done"
-        lines, own = [], set()
-        for batch in batches:
-            count = 0
-            for day in batch["days"]:
-                for platform in day["platforms"]:
-                    key = f"{batch['brand']}/{day['time'][:10]}/{platform}"
-                    own.add(key)
-                    row = self.store.data["posts"][key]
-                    if row["status"] == "scheduled":
-                        count += 1
-                    else:
-                        why = row.get("reason") or NOT_SCHEDULED.get(row["status"], row["status"])
-                        lines.append(f"Not scheduled: {day['id']} · {LABELS[platform]} · {why}")
-            lines.append(f"{BRANDS[batch['brand']]}: {count} posts are scheduled in Blotato.")
-        if earlier := self.earlier(preview["week"], own):
+        done = {}
+        for batch in self.batches(preview):
+            brand = batch["brand"]
+            done[brand] = self.step("scheduling", self.hand_over_brand, preview, batch, brands=[brand])
+        self.step("calendar", self.look, brands=preview["brands"])
+        for batch in self.batches(preview):
+            if done[batch["brand"]]:
+                self.report(preview, batch)
+        if all(done.values()):
+            preview["state"] = "done"
+            self.store.save()
+
+    def report(self, preview, batch):
+        brand, lines, own, count = batch["brand"], [], set(), 0
+        for day in batch["days"]:
+            for platform in day["platforms"]:
+                key = f"{brand}/{day['time'][:10]}/{platform}"
+                own.add(key)
+                row = self.store.data["posts"][key]
+                if row["status"] == "scheduled":
+                    count += 1
+                else:
+                    why = row.get("reason") or NOT_SCHEDULED.get(row["status"], row["status"])
+                    lines.append(f"Not scheduled: {day['id']} · {LABELS[platform]} · {why}")
+        lines.append(f"{BRANDS[brand]}: {count} posts are scheduled in Blotato.")
+        if earlier := self.earlier(preview["week"], [brand], own):
             lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
         lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com",
-                  "A new /approve comment on the preview can still leave posts out, but brings none back."]
-        if preview["photos"]:
-            number = min(preview["photos"])
-            lines.append(f"To take out a photo, for example {number}, run this on the Mini: "
-                         f"{CLI} remove {preview['code']} {number}")
+                  "To stop the whole week, close the preview's issue. Its posts still waiting are then deleted: "
+                  + self.issues.link(preview["issue"])]
+        if numbers := [n for n in sorted(preview["photos"]) if n.startswith(PREFIX[brand])]:
+            lines.append(f"To take out a photo, for example {numbers[0]}, run this on the Mini: "
+                         f"{CLI} remove {preview['code']} {numbers[0]}")
         self.tell(
-            f"Social · week of {preview['week']} is in Blotato",
+            [brand],
+            f"week of {preview['week']} is in Blotato",
             "\n".join(lines),
-            once=f"{preview['code']}/done",
+            once=f"{preview['code']}/{brand}/done",
         )
 
     def look(self):
@@ -598,14 +622,13 @@ class Cycle:
             return True
         if self.store.data["compare"]:
             return False
-        dropped = {tuple(d) for d in preview["dropped"]}
         check(batch["brand"], self.cfg, captions(batch), live=True)
         made = self.store.data["made"]
         if not made["posts"]:  # what is in the calendar now cannot be a post that is made next
             made["before"] = sorted(w.id for w in waiting(self.api))
         return schedule(
             batch,
-            dropped,
+            preview["approval"]["drop"],
             self.store,
             self.api,
             self.clock,
@@ -650,6 +673,9 @@ class Cycle:
     def weekly(self):
         start, asked = self.target_week(), [date.fromisoformat(w) for w in self.store.data["redraft"]]
         for week in asked:
+            if any(p["week"] == week.isoformat() and p["state"] == "replaced" and "shut" not in p
+                   for p in self.store.data["previews"]):
+                continue  # posts of the closed one still have to come down
             if self.today >= week + timedelta(days=7) or self.prepare(week):
                 self.store.data["redraft"].remove(week.isoformat())
                 self.store.save()
@@ -661,7 +687,7 @@ class Cycle:
         week, drafts = start.isoformat(), self.store.data["drafts"]
         for brand in BRANDS:
             if "batch" not in drafts.get(f"{brand}/{week}", {}):
-                self.step(f"{BRANDS[brand]} draft", self.draft, brand, start)
+                self.step("draft", self.draft, brand, start, brands=[brand])
         # A cancelled preview still counts as shown: only Hank asks for another one.
         shown = {
             b for p in self.store.data["previews"] if p["week"] == week and p["state"] != "replaced"
@@ -672,7 +698,8 @@ class Cycle:
         fresh = [b for b in ready if b not in shown and b not in empty]
         if len(empty) == len(BRANDS):
             self.tell(
-                f"Social · nothing left to approve for the week of {week}",
+                BRANDS,
+                f"nothing left to approve for the week of {week}",
                 "Every post of that week was already handled, or its time has passed.\n\n"
                 + "\n".join(self.earlier(week)),
                 once=f"{identity([drafts[f'{b}/{week}']['batch'] for b in empty])}/empty",
@@ -702,7 +729,8 @@ class Cycle:
         preview["issue"] = self.issues.ensure(f"{title} · {preview['code']}", preview["body"])
         self.store.save()
         self.tell(
-            title + " · ready to approve",
+            preview["brands"],
+            f"week of {preview['week']} is ready to approve",
             f"See every post and approve the week here: {self.issues.link(preview['issue'])}",
             once=f"{preview['code']}/ready",
         )
@@ -755,7 +783,7 @@ class Cycle:
     def purge(self):
         """Delete local photos no pending week needs."""
         closed = {
-            f"{b}/{p['week']}" for p in self.store.data["previews"] if p["state"] in ("done", "expired", "cancelled")
+            f"{b}/{p['week']}" for p in self.store.data["previews"] if p["state"] in ("done", "over", "cancelled")
             for b in p["brands"]
         }
         keep = {

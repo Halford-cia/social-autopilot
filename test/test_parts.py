@@ -93,11 +93,18 @@ class Repository(Case):
     def test_only_an_open_unedited_preview_is_returned(self):
         self.assertEqual(self.read(**self.CLEAN)[0], "preview")
         for change in [dict(lastEditedAt="2099-12-01T10:00:00Z"), dict(editor={"login": "x"}),
-                       dict(includesCreatedEdit=True), dict(state="CLOSED"), dict(author={"databaseId": 8}),
-                       dict(timelineItems={"nodes": [{"__typename": "ClosedEvent"}]}),  # closed, then reopened
-                       dict(timelineItems=None)]:
+                       dict(includesCreatedEdit=True), dict(state="CLOSED"),
+                       dict(timelineItems={"nodes": [{"__typename": "ClosedEvent"}]})]:  # closed, then reopened
             self.assertEqual(self.read(**self.CLEAN | change), ("", []))
-        self.assertEqual(self.read(), ("", []))  # GitHub did not report the edit state
+
+    def test_an_unclear_answer_is_an_error_and_never_reads_as_closed(self):
+        """Closing takes posts down, so another login or a missing field must not look like it."""
+        for change in [dict(author={"databaseId": 8}), dict(author=None), dict(timelineItems=None)]:
+            with self.subTest(change=change), self.assertRaises(Exception):
+                self.read(**self.CLEAN | change)
+        for field in self.CLEAN:
+            with self.subTest(field=field), self.assertRaises(Exception):
+                self.read(**{k: v for k, v in self.CLEAN.items() if k != field})
 
     def test_comment_edits_are_marked(self):
         def edited(**edit):

@@ -34,25 +34,39 @@ An email with a link arrives when the preview is ready. It is a GitHub issue in 
 
 1. Check the account names under each brand.
 2. Look through the posts. Each has a number: `E1` to `E7` for Stay Eden, `A1` to `A7` for Acacia.
-3. Comment the `/approve …` line from the preview. To leave posts out, add them to the end of the line:
+3. Comment the `/approve …` line from the preview, once. To leave posts out, add them to the end of the line first:
 
 | Comment | Result |
 | --- | --- |
 | `/approve 1a2b3c4d5e6f` | The whole week is scheduled |
-| `/approve 1a2b3c4d5e6f drop A3` | A3 is left out on every feed |
-| `/approve 1a2b3c4d5e6f drop A3 E5-fb` | A3 is left out, and E5 is left out on Facebook only (`-ig`, `-fb`, `-gbp`) |
+| `/approve 1a2b3c4d5e6f drop A2 A5` | A2 and A5 are left out on every feed, and the rest is scheduled |
 
-The Mini reads the issue every 15 minutes. It then emails what was scheduled, and what was not and why.
+These are the only two forms. The Mini reads the issue every 15 minutes. It then emails, for each brand, what was scheduled, and what was not and why. Every email starts with the brand's name; one about something both brands share, such as the approval, starts with both.
 
 - Before the approval the Mini only reads from Blotato (accounts, calendar, inbox). No caption, photo or post goes there. The screened preview photos are stored in the private approvals repository.
-- **To correct an approval, comment a new `/approve` line.** The Mini reads the latest line again in every cycle, for the posts it has not sent yet. **If you delete the newest line, the posts not sent yet wait** and an email says so. An older line never takes its place: comment a new one. An approved post is sent once, at the next cycle, unless posting is on hold. After that, change its words or time in Blotato's calendar.
-- **A post you leave out in any `/approve` line stays out,** also if a later line does not name it. If it was already in Blotato, the Mini deletes it there and emails you, also if you moved or reworded it. This works until the week's last post, as long as the issue is open. To get a post back, ask for a [new preview](#get-a-new-preview).
-- **The Mini knows each of its posts by Blotato's own ID, and deletes a dropped post by that ID only.** If the ID is missing or no longer in the calendar, the email says **NOT SURE**: nothing was deleted, and the slot stays taken. Look for the post in Blotato's calendar and on the platform, and delete it there yourself. A copy you made of the post is not deleted; the email names copies with the same photo on that feed as **STILL WAITING**.
-- **The code in the line is checked first.** A line with the code of another week does nothing, in either week, and an email says where it belongs. A line with a wrong or missing code leaves nothing out either, and as the latest line it holds back what was not sent yet.
-- Only a new, unedited comment from Hank's account counts, and the latest `/approve` line decides. If it cannot be read or was deleted, nothing more is scheduled and an email says why.
-- **Closing the issue or editing its text cancels the preview for good.** Reopening it does nothing. So leave it open until the email says the week is in Blotato. If it is closed while some posts still wait, those are not scheduled. Posts already in Blotato stay there, and the email says how many.
+- **The line is read strictly.** With any other character, spelling, dash or feed name nothing is scheduled, and an email shows the exact line to paste. Until one is used, only Hank's latest comment counts, whatever it says, and it must not be edited.
+- **An approval is final.** Later comments change nothing, and an email says so. **Deleting or editing a comment never stops a week.**
+- To leave out one feed only, approve the week, then delete that one post in Blotato's calendar. Change the words or time of a post there too.
 - A late approval schedules only the posts still at least 5 minutes away.
 - If one brand cannot be drafted, the other brand's preview opens alone at 6 PM on Sunday. The late brand gets its own preview if it is ready by Monday.
+
+### Stop or change an approved week
+
+**Close the issue.** At its next check the Mini:
+
+1. schedules nothing more from that preview, for good, also if the issue is reopened;
+2. deletes every post of that week that still waits in Blotato's calendar, also those you moved or reworded, and those from an earlier preview of the same week;
+3. emails you, for each brand, what became of each post.
+
+This works until the week is over and none of its posts waits any more. So leave the issue open as long as the posts should go out. Editing the issue's text does the same as closing it. Deleting the issue does not: the Mini only reports that it cannot read it.
+
+Then [ask for a new preview](#get-a-new-preview) if you want another version of the week.
+
+- If a post goes out in less than 15 minutes, or the Mini is paused or off, delete it in Blotato's calendar yourself.
+- The Mini knows each of its posts by Blotato's own ID, and deletes by that ID only. If the ID is missing or no longer in the calendar, the email says **NOT SURE**: nothing was deleted, and the slot stays taken. Look for the post in Blotato's calendar and on the platform, and delete it there yourself.
+- **NOT DELETED** means that Blotato refused. The Mini tries again every 15 minutes, and a new preview waits until those posts are gone.
+- A copy you made of a post is not deleted. The email names copies with the same photo on that feed as **STILL WAITING**.
+- Posts that are already public stay. Take them down on the platform.
 
 ### Get a new preview
 
@@ -60,9 +74,9 @@ The Mini reads the issue every 15 minutes. It then emails what was scheduled, an
 .venv/bin/python -m social.cli new-preview
 ```
 
-Use it after a cancelled preview, after correcting an account, or if you want another draft. The old preview is closed and its code can no longer approve anything. The new one arrives by email after the next cycle, and it needs its own approval.
+Use it after you closed a preview, or after correcting an account. The old preview's code can no longer approve anything. The new one arrives by email after the next cycle, and it needs its own approval.
 
-Posts already in Blotato, marked **UNKNOWN** or **NOT SURE**, or taken out for permission stay as they are and are not offered again. The new preview lists them at the top, and so does the email after its approval. Posts that were dropped, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
+If you closed the old issue first, the whole rest of the week is offered again. If you did not, posts already in Blotato stay there and are not offered again. The same goes for posts marked **UNKNOWN** or **NOT SURE**, or taken out for permission. The new preview lists all of these at the top, and so does the email after its approval. Posts that were left out, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
 
 ## Acacia photo permission
 
@@ -252,7 +266,7 @@ launchctl bootstrap "gui/$(id -u)" "$agent_plist"
 launchctl print "gui/$(id -u)/com.acacia.social-autopilot"
 ```
 
-If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`, or until none of them waits any more. You can approve the week meanwhile, and correct the approval with a new `/approve` line.
+If posts made by hand already wait in Blotato, an email lists them first, and nothing is posted until you run `compare` and answer `yes`, or until none of them waits any more. You can approve the week meanwhile. To take that back, close the issue.
 
 Setup is done when the preview email arrives and its photos open on Hank's phone. The first draft can take a while, because every photo is screened. If macOS asks for Keychain or Mail access, allow it. The Mini waits a minute for that at most, and tries again at the next cycle. The Mini user must stay signed in.
 
@@ -281,13 +295,13 @@ An older ledger does not know the posts made after the backup. The Mini notices 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
 2. Put the whole `ledger` folder back, photos included.
 3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time. It also reads what was published since, so that nothing goes out a second time.
-4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it: before you answer, leave its slot out on the preview (`drop A2-gbp`). Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
-5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week. If you deleted or corrected an `/approve` line since, check that the latest line on the preview is the one you want.
+4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it and would post its slot again: delete it before you answer, and reword the one the Mini makes. Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
+5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week. If the backup is older than your approval, the Mini reads your latest comment on the preview again, so check that it is the approval you want.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 
 If you resume without step 3, the Mini compares by itself. It goes on if nothing is unknown, and otherwise emails the list and waits.
 
-A post you keep this way has no saved ID. If you drop it later, the email says **NOT SURE** and you delete it in Blotato.
+A post you keep this way has no saved ID. If you close the week later, the email says **NOT SURE** and you delete it in Blotato.
 
 Until a listed post is deleted, the Mini may not withdraw it if its job loses the label. It also gives no warning about posts that were made after the backup and are already published. If such a photo is withdrawn, look for it on the platforms.
 
