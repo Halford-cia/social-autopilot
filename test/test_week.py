@@ -88,20 +88,36 @@ class BeforeApproval(Mini):
         self.tick()
         self.assertEqual(len(self.web.sent), 32)
 
-    def test_a_closed_or_edited_preview_approves_nothing(self):
+    def test_a_closed_preview_approves_nothing(self):
         self.tick()
         self.comment("/approve " + self.code())
-        for body in ("", self.repo.bodies[1] + " "):
-            self.repo.bodies[1] = body
+        self.repo.by_hank.add(1)
+        self.tick()
+        self.tick()
+        self.assert_nothing_in_blotato()
+        told = [m for m in self.mail if "is cancelled" in m[1]]
+        self.assertEqual([m[1].split(" · ")[0] for m in told], ["Stay Eden", "Acacia Roofing"])
+        for mail in told:
+            self.assertIn("Nothing was waiting in Blotato.", mail[2])
+        self.assertEqual(self.repo.closed, {1})
+
+    def test_an_edited_preview_cannot_be_approved_and_says_so(self):
+        self.tick()
+        self.repo.edited.add(1)
+        self.tick()
+        self.assertEqual(len(self.mail), 1)  # the edit alone changes nothing
+        self.comment("/approve " + self.code())
+        for _ in range(3):
             self.tick()
         self.assert_nothing_in_blotato()
-        self.assertEqual(len([s for s in self.subjects() if "is cancelled" in s]), 2)  # one per brand
-        self.assertEqual(self.repo.closed, {1})
+        self.assertEqual((len(self.mail), self.repo.open()), (2, [1]))
+        self.assertIn("text was edited on GitHub, so it cannot be approved", self.mail[-1][2])
+        self.assertIn("new-preview --week 2026-11-30", self.mail[-1][2])
 
     def test_an_unapproved_week_expires(self):
         self.tick()
         self.tick(datetime(2026, 12, 7, 0, 5, tzinfo=CT))
-        self.assertEqual(self.data["previews"][0]["state"], "over")
+        self.assertEqual((self.data["previews"][0]["state"], self.repo.open()), ("over", [2]))
         self.comment("/approve " + self.code())
         self.tick()
         self.assert_nothing_in_blotato()
@@ -135,17 +151,17 @@ class Approval(Mini):
         self.mail.clear()
         first = dict(self.repo.comments[1][0])
         for change in (lambda: self.comment("/approve " + self.code() + " drop A1 E2"),
-                       lambda: self.repo.comments[1].pop(),  # back to what was used: nothing to say
+                       lambda: self.repo.comments[1].pop(),
                        lambda: self.repo.comments[1][0].update(body=first["body"] + " drop A2", edited=True),
                        lambda: self.repo.comments[1].clear()):
             change()
             self.tick(self.now + timedelta(hours=1))
             self.tick()
         self.assertEqual((len(self.web.sent), len(self.web.schedules)), (35, 35))
-        self.assertEqual(len(self.mail), 3)
+        self.assertEqual(len(self.mail), 4)
         for mail in self.mail:
-            self.assertIn("is approved, and your comment changed nothing", mail[1])
-            self.assertIn("close the preview's issue: https://github.example.invalid/owner/ops/issues/1", mail[2])
+            self.assertIn("your comment changed nothing", mail[1])
+            self.assertIn("both brands, close its issue. The posts still waiting are then deleted: https://github.example.invalid/owner/ops/issues/1", mail[2])
 
     def test_deleting_the_used_line_is_answered_also_after_a_refused_one(self):
         self.tick()
@@ -328,7 +344,40 @@ class Drafting(Mini):
         self.assertIn("Acacia Roofing · draft needs attention", self.subjects())
         self.facts.side_effect = None  # Acacia is fixed on Monday and gets its own preview
         self.tick(SUNDAY + timedelta(days=1))
-        self.assertEqual(self.shown()[1], "Social · week of 2026-11-30 · Acacia Roofing")
+        # One issue per week: Stay Eden was not approved yet, so the new issue has both, under a new code.
+        self.assertEqual(self.shown()[1], "Social · week of 2026-11-30 · Stay Eden + Acacia Roofing")
+        self.assertEqual(self.repo.open(), [2])
+        self.assertIn("It replaces the earlier issue", self.mail[-1][2])
+        self.comment("/approve " + self.code(1), issue=2)
+        self.tick()
+        self.assertEqual(len(self.web.sent), 32)  # A1's time has passed
+
+    def late_acacia(self):
+        """Stay Eden is approved alone on Sunday evening. Acacia follows on Monday, in an issue of its own."""
+        self.facts.side_effect = lambda brand, *_, **__: (_ for _ in ()).throw(ValueError()) if brand == "acacia" else None
+        self.tick(SUNDAY.replace(hour=18))
+        self.comment("/approve " + self.code())
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 14)
+        self.facts.side_effect = None
+
+    def test_the_late_brands_issue_stops_both(self):
+        self.late_acacia()
+        self.tick(datetime(2026, 11, 30, 7, tzinfo=CT))
+        self.assertEqual((self.shown()[1], self.repo.open()), ("Social · week of 2026-11-30 · Acacia Roofing", [2]))
+        self.repo.by_hank.add(2)
+        self.mail.clear()
+        self.tick()
+        self.assertEqual(self.web.schedules, {})
+        self.assertEqual([m[2].count("Deleted: ") for m in self.mail], [14, 0])
+        self.assertIn("Nothing was waiting", self.mail[1][2])
+
+    def test_after_a_closing_the_late_brand_is_not_offered_either(self):
+        self.late_acacia()
+        self.repo.by_hank.add(1)
+        for hours in (24, 25):
+            self.tick(SUNDAY.replace(hour=7) + timedelta(hours=hours))
+        self.assertEqual((self.web.schedules, len(self.repo.titles)), ({}, 1))
 
     def test_first_start_midweek_prepares_the_next_full_week_only(self):
         for day in (3, 4, 7, 8, 9):  # Thursday, Friday, Monday, Tuesday, Wednesday

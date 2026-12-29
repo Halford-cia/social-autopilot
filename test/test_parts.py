@@ -90,26 +90,36 @@ class Repository(Case):
 
     CLEAN = dict(lastEditedAt=None, editor=None, includesCreatedEdit=False, timelineItems={"nodes": []})
 
-    def test_only_an_open_unedited_preview_is_returned(self):
-        self.assertEqual(self.read(**self.CLEAN)[0], "preview")
-        for change in [dict(lastEditedAt="2099-12-01T10:00:00Z"), dict(editor={"login": "x"}),
-                       dict(includesCreatedEdit=True), dict(state="CLOSED"),
-                       dict(timelineItems={"nodes": [{"__typename": "ClosedEvent"}]})]:  # closed, then reopened
-            self.assertEqual(self.read(**self.CLEAN | change), ("", []))
+    def closed_by(self, *actors, **more):
+        return self.CLEAN | {"timelineItems": {"nodes": [{"actor": a and {"databaseId": a}} for a in actors]}} | more
+
+    def test_an_edit_is_not_a_closing(self):
+        """C369: a note added to the open issue deleted an approved week."""
+        seen = self.read(**self.CLEAN)
+        self.assertEqual((seen["closed"], seen["open"], seen["body"]), (False, True, "preview"))
+        for change in [dict(lastEditedAt="2099-12-01T10:00:00Z"), dict(editor={"login": "x"}), dict(includesCreatedEdit=True)]:
+            seen = self.read(**self.CLEAN | change)
+            self.assertEqual((seen["closed"], seen["open"], seen["body"]), (False, True, None))
+            self.assertTrue(self.read(**self.closed_by(123, state="CLOSED") | change)["closed"])
+
+    def test_a_closing_counts_for_good_and_the_minis_own_never(self):
+        for actors, state, closed in [((123,), "CLOSED", True), ((123,), "OPEN", True), ((9, 123), "CLOSED", True),
+                                      ((None,), "CLOSED", True), ((9,), "CLOSED", False), ((9, 9), "OPEN", False)]:
+            with self.subTest(actors=actors, state=state):
+                seen = self.read(**self.closed_by(*actors, state=state))
+                self.assertEqual(seen["closed"], closed)
+                self.assertEqual(seen.get("open"), None if closed else state == "OPEN")
 
     def test_an_unclear_answer_is_an_error_and_never_reads_as_closed(self):
-        """Closing takes posts down, so another login or a missing field must not look like it."""
-        for change in [dict(author={"databaseId": 8}), dict(author=None), dict(timelineItems=None)]:
+        """Closing takes posts down, so another login or a missing event must not look like it."""
+        for change in [dict(author={"databaseId": 8}), dict(author=None), dict(timelineItems=None), dict(state="CLOSED")]:
             with self.subTest(change=change), self.assertRaises(Exception):
                 self.read(**self.CLEAN | change)
-        for field in self.CLEAN:
-            with self.subTest(field=field), self.assertRaises(Exception):
-                self.read(**{k: v for k, v in self.CLEAN.items() if k != field})
 
     def test_comment_edits_are_marked(self):
         def edited(**edit):
             node = dict(id="IC_1", body="/approve x", createdAt="2026-11-28T12:00:00Z", author={"databaseId": 123}, **edit)
-            return self.read([node], **self.CLEAN)[1][0]["edited"]
+            return self.read([node], **self.CLEAN)["comments"][0]["edited"]
 
         self.assertIs(edited(**self.CLEAN), False)
         self.assertTrue(edited(**self.CLEAN | {"editor": {"login": "moderator"}}))
@@ -122,8 +132,14 @@ class Repository(Case):
         self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"state": "closed"})
 
     def test_a_public_repository_is_refused(self):
-        with patch.object(Issues, "api", return_value={"private": False, "id": 9}), self.assertRaises(ValueError):
-            Issues("owner/ops")
+        """And Hank's own login. Neither may write or approve a preview, and both can still see a closing."""
+        for private, approver in ((False, 123), (True, 9)):
+            with patch.object(Issues, "api", return_value={"private": private, "id": 9}):
+                issues = Issues("owner/ops")
+                with self.assertRaises(ValueError):
+                    issues.check(approver)
+        with patch.object(Issues, "api", return_value={"private": True, "id": 9}):
+            Issues("owner/ops").check(123)
 
     def test_photo_is_stored_once_and_a_different_file_is_refused(self):
         path = "photos/2026-11-30/a.jpg"

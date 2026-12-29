@@ -29,9 +29,9 @@ class Known(CommandLine):
     def move(self, i, when):
         self.web.schedules[i]["scheduledAt"] = when
 
-    def close(self, now=None):
+    def close(self, now=None, issue=1):
         """Hank closes the issue. Returns {brand: text} of the emails about it."""
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(issue)
         return self.told(now)
 
     def told(self, now=None):
@@ -94,9 +94,9 @@ class Closed(Known):
     def test_a_finished_week_can_be_closed_without_any_news(self):
         for i in list(self.web.schedules):
             self.web.publish(i)
-        self.tick(at(6, 20))
-        self.assertEqual(self.data["previews"][0]["state"], "over")
-        self.assertEqual(self.close(at(6, 21)), {})
+        self.tick(at(7, 0, 5))
+        self.assertEqual((self.data["previews"][0]["state"], self.repo.closed), ("over", {1}))  # by the Mini
+        self.assertEqual(self.close(at(7, 1)), {})
 
     def test_two_posts_at_one_time_are_told_apart(self):
         """C354: one Page's warning hid the other's, and one email said both NOT DELETED and Deleted."""
@@ -119,7 +119,7 @@ class Closed(Known):
     def test_blotato_is_down_while_the_week_is_closed(self):
         self.web.fail["GET", "/v2/schedules"] = 503
         self.assertEqual(self.close(), {})
-        self.assertIn("Stay Eden + Acacia Roofing · closed preview of 2026-11-30 needs attention", self.subjects())
+        self.assertIn("Stay Eden + Acacia Roofing · closing the issue for 2026-11-30 will not work now, delete the posts in Blotato", self.subjects())
         self.web.fail.clear()
         real, reads = self.web.blotato, []
 
@@ -143,7 +143,7 @@ class Closed(Known):
             with self.subTest(closed_first=closed_first):
                 if not closed_first:
                     self.setUp()
-                self.repo.bodies[1] = ""
+                self.repo.by_hank.add(1)
                 if not closed_first:
                     self.tick()
                 self.assertEqual(self.cli("new-preview")[0], 0)
@@ -159,7 +159,7 @@ class Closed(Known):
 
     def test_the_new_preview_waits_until_the_old_posts_are_gone(self):
         self.web.fail["DELETE", "/v2/schedules/" + self.one(A2)] = 503
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(1)
         self.cli("new-preview")
         self.tick()
         self.assertEqual(len(self.repo.titles), 1)
@@ -176,7 +176,6 @@ class Closed(Known):
 
         def close(number):
             real(number)
-            self.repo.bodies[number] = ""
             raise RuntimeError("GitHub operation failed")  # it worked, and only the answer is lost
 
         with patch.object(self.repo, "close", close):
@@ -191,6 +190,265 @@ class Closed(Known):
         self.assertEqual((len(self.web.schedules), self.data["previews"][0]["state"]), (35, "done"))
 
 
+class OneIssue(Known):
+    """C369: exactly one issue is open while posts wait, and closing it stops everything, whatever preview it came from."""
+
+    def closing_stops_all(self, issue, counts, now=MONDAY):
+        self.assertEqual(self.repo.open(), [issue])
+        told = self.close(now, issue)
+        self.assertEqual(self.web.schedules, {})
+        self.assertEqual([told[b].count("Deleted: ") for b in ("Stay Eden", "Acacia Roofing")], counts)
+        self.assertEqual(self.repo.open(), [])
+
+    def replaced(self, issue=None):
+        self.assertEqual(self.cli("new-preview")[0], 0)
+        self.tick(self.now + timedelta(hours=1))
+        if issue:
+            self.comment("/approve " + self.code(issue - 1), issue=issue)
+            self.tick()
+
+    def test_a_replacement_with_one_brand_stops_both(self):
+        self.approved(" drop A2")
+        self.replaced(2)
+        self.assertEqual(self.data["previews"][1]["brands"], ["acacia"])
+        self.assertEqual(len(self.web.schedules), 35)
+        self.closing_stops_all(2, [14, 21])
+
+    def test_a_replacement_that_is_not_approved_yet_stops_them_too(self):
+        self.approved(" drop A2")
+        self.replaced()
+        self.closing_stops_all(2, [14, 18])
+
+    def test_a_reconnected_page(self):
+        page = self.web.names["acacia"].pop("facebook")
+        self.approved()
+        self.web.names["acacia"]["facebook"] = page
+        self.replaced(2)
+        self.closing_stops_all(2, [14, 21])
+
+    def test_the_issue_stays_when_there_is_nothing_new_to_approve(self):
+        self.approved()
+        self.replaced()
+        self.assertIn("nothing left to approve", self.subjects()[-1])
+        self.assertIn("owner/ops/issues/1", self.mail[-1][2])
+        self.comment("/approve " + self.code())  # its line is dead, and Hank hears so
+        self.tick()
+        self.assertIn("your comment changed nothing", self.mail[-1][1])
+        self.closing_stops_all(1, [14, 21])
+        self.tick(MONDAY + timedelta(hours=1))
+        self.assertEqual(len(self.repo.titles), 1)
+
+    def test_the_old_issue_works_until_the_new_one_is_there(self):
+        self.approved(" drop A2")
+        self.facts.side_effect = ValueError("not now")
+        self.replaced()
+        self.assertEqual(len(self.repo.titles), 1)
+        self.closing_stops_all(1, [14, 18])
+
+    def test_closing_the_old_issue_while_the_new_one_is_drafted(self):
+        self.approved(" drop A2")
+        real = self.repo.ensure
+
+        def ensure(title, body):
+            self.repo.by_hank.add(1)
+            return real(title, body)
+
+        self.cli("new-preview")
+        self.mail.clear()
+        with patch.object(self.repo, "ensure", ensure):
+            self.tick()
+        self.assertEqual((self.web.schedules, self.repo.open()), ({}, []))
+        self.assertEqual(sum(m[2].count("Deleted: ") for m in self.mail), 32)
+
+    def test_an_old_issue_that_cannot_be_read_does_not_hide_the_closing(self):
+        self.approved(" drop A2")
+        self.cli("new-preview")
+        with patch.object(self.repo, "close", side_effect=RuntimeError("GitHub operation failed")):
+            self.tick()
+        self.assertEqual(self.repo.open(), [1, 2])
+        real = self.repo.read
+
+        def read(number):
+            if number == 1:
+                raise RuntimeError("GitHub operation failed")
+            return real(number)
+
+        with patch.object(self.repo, "read", read):
+            self.close(MONDAY, 2)
+        self.assertEqual((self.web.schedules, self.repo.open()), ({}, []))
+
+    def test_closing_the_old_issue_just_before_the_mini_does(self):
+        self.approved(" drop A2")
+        self.cli("new-preview")
+        real = self.repo.close
+
+        def close(number):
+            self.repo.by_hank.add(1)
+            real(number)
+
+        with patch.object(self.repo, "close", close):
+            self.tick()
+        self.assertEqual((self.web.schedules, self.repo.open()), ({}, []))
+
+    def test_nothing_is_scheduled_while_the_issue_cannot_be_read(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.web.fail["GET", "/v2/projects/703"] = 503
+        self.tick()
+        self.web.fail.clear()
+        with patch.object(self.repo, "read", side_effect=RuntimeError("GitHub operation failed")):
+            self.tick()
+        self.assertEqual(len(self.web.schedules), 32)
+
+    def test_an_edit_stops_nothing_and_a_closing_still_does(self):
+        self.approved()
+        self.repo.edited.add(1)
+        self.mail.clear()
+        self.tick(MONDAY)
+        self.assertEqual((len(self.web.schedules), self.mail), (35, []))
+        self.closing_stops_all(1, [14, 21])
+
+    def test_an_edit_does_not_stop_the_rest_of_an_accepted_approval(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        self.web.fail["GET", "/v2/projects/703"] = 503
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 32)
+        self.web.fail.clear()
+        self.repo.edited.add(1)
+        self.tick()
+        self.assertEqual(len(self.web.schedules), 35)
+
+    def test_a_restored_ledger_gets_its_issue_back(self):
+        """The backup is from before new-preview, so its issue is the only one that this ledger knows."""
+        self.approved(" drop A2")
+        backup = json.dumps(self.data)
+        self.replaced()
+        self.assertEqual(self.repo.open(), [2])
+        (self.root / "state.json").write_text(backup)
+        self.tick()
+        self.assertIn(1, self.repo.open())
+        self.close(MONDAY)
+        self.assertEqual(self.web.schedules, {})
+
+
+class AnySettings(Known):
+    """C369: reading a closing depends on the GitHub login alone."""
+
+    def test_no_setting_stops_a_closing(self):
+        self.approved()
+        good, ledger = json.dumps(self.cfg), json.dumps(self.data)
+        self.web.cfg = json.loads(good)
+        schedules, status = dict(self.web.schedules), dict(self.web.status)
+        breaks = {
+            "caption limit": lambda c: c["claude"].pop("maxTokensPerRun"),
+            "no Claude block": lambda c: c.pop("claude"),
+            "no repository": lambda c: c.pop("operationsRepo"),
+            "another repository": lambda c: c.update(operationsRepo="owner/other"),
+            "no approver": lambda c: c.update(approverId=0),
+            "no brands": lambda c: c.pop("brands"),
+            "everything": lambda c: c.clear(),
+        }
+        for name, change in breaks.items():
+            with self.subTest(name=name):
+                self.web.schedules, self.web.status = dict(schedules), dict(status)
+                self.data = json.loads(ledger)
+                self.save()
+                self.repo.by_hank.clear()
+                self.repo.closed.clear()
+                self.cfg.clear()
+                self.cfg.update(json.loads(good))
+                change(self.cfg)
+                self.now = MONDAY
+                asked = []
+                with patch("social.cli.Issues", side_effect=lambda repo: asked.append(repo) or self.repo):
+                    self.cli_tick()
+                    self.assertEqual(len(self.web.schedules), 35)
+                    if name != "another repository":
+                        self.assertIn("Closing a week's issue still stops the week", self.mail[-1][2])
+                    self.repo.by_hank.add(1)
+                    self.mail.clear()
+                    self.cli_tick()
+                self.assertEqual(self.web.schedules, {})
+                self.assertEqual([m[2].count("Deleted: ") for m in self.mail if "is cancelled" in m[1]], [14, 21])
+                self.assertIn("owner/ops", asked)
+
+    def cli_tick(self):
+        """Through the command, so that its own reading of config.json counts too."""
+        from social import cli
+        (self.root / "config.json").write_text(json.dumps(self.cfg))
+        if not (self.root / "ledger").exists():
+            (self.root / "ledger").symlink_to(self.root)
+        with (patch("sys.argv", ["social", "tick", "--config", str(self.root / "config.json")]),
+              patch("social.cli.DATA", self.root), patch("social.cli.secret", return_value="fixture")):
+            cli.main()
+
+    def test_without_github_hank_is_told_plainly(self):
+        self.approved()
+        for broken in ("read", "login"):
+            with self.subTest(broken=broken):
+                self.mail.clear()
+                self.now += timedelta(days=1)
+                github = patch.object(self.repo, "read", side_effect=RuntimeError("private detail"))
+                if broken == "login":
+                    github = patch.object(self, "repo", None)
+                with github:
+                    self.assertFalse(self.tick())
+                    self.assertFalse(self.tick())
+                told = [m for m in self.mail if "closing the issue for 2026-11-30 will not work now, delete the posts in "
+                                                "Blotato" in m[1]]
+                self.assertEqual(len(told), 1)
+                self.assertIn("closing the issue stops nothing", told[0][2])
+                self.assertNotIn("private detail", str(self.mail))
+                self.assertGreater(len(self.web.schedules), 0)
+
+
+class LateAndUnsure(Known):
+    """C369: a moved post whose saved ID is missing or no longer right was forgotten after the week's last slot."""
+
+    LATE = "2026-12-07T04:30:00Z"  # Sunday 10:30 PM
+
+    def check_warning(self, own):
+        for i in [i for i in self.web.schedules if i != own]:
+            self.web.publish(i)
+        for now in (at(6, 20), at(7, 0, 5)):  # still waiting on Monday, if Hank moved it that far
+            self.tick(now)
+            self.assertIn(1, self.repo.open())
+        body = self.close(at(7, 0, 15))["Stay Eden"]
+        self.assertRegex(body, "NOT SURE, so nothing was deleted.*Stay Eden E7 · Facebook Page")
+        self.assertIn(own, self.web.schedules)
+
+    def test_a_move_that_changed_the_id(self):
+        self.approved()
+        self.tick(MONDAY)
+        item = self.web.schedules.pop(self.one("eden/2026-12-06/facebook"))
+        self.web.schedules["new id"] = dict(item, scheduledAt=self.LATE)
+        self.check_warning("new id")
+
+    def test_a_kept_post_without_an_id(self):
+        self.approved()
+        self.tick(MONDAY)
+        own = self.one("eden/2026-12-06/facebook")
+        self.move(own, self.LATE)
+        row = self.data["posts"]["eden/2026-12-06/facebook"]
+        del row["schedule"], row["id"]  # as after `compare`
+        self.save()
+        self.check_warning(own)
+
+    def test_once_it_is_out_the_mini_closes_the_issue(self):
+        self.approved()
+        self.tick(MONDAY)
+        own = self.one("eden/2026-12-06/facebook")
+        self.move(own, "2026-12-07T15:00:00Z")
+        for i in [i for i in self.web.schedules if i != own]:
+            self.web.publish(i)
+        self.tick(at(7, 8))
+        self.assertIn(1, self.repo.open())
+        self.web.publish(own)
+        self.tick(at(7, 10))
+        self.assertNotIn(1, self.repo.open())
+
+
 class DeletedComment(Known):
     def test_closing_stops_the_week_whatever_was_deleted_before_the_mini_looked(self):
         """C354: deleting a correction the Mini never saw cannot be noticed. Closing always is, and Hank is told so."""
@@ -200,7 +458,7 @@ class DeletedComment(Known):
         self.comment("/approve " + self.code())
         self.comment("/approve " + self.code() + " drop A2")
         self.repo.comments[1].pop()
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(1)
         self.tick(SUNDAY + timedelta(minutes=15))
         self.assertEqual(self.web.sent, [])
 

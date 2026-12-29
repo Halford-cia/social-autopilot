@@ -40,7 +40,7 @@ class CommandLine(Mini):
             patch("social.cli.DATA", self.root),
             patch("social.cli.secret", return_value="fixture"),
             patch("social.cli.now", lambda: self.now, create=True),
-            patch("social.cli.Issues", side_effect=AssertionError("GitHub call")),
+            patch("social.cli.Issues", side_effect=lambda _: self.repo if args[0] == "tick" else self.fail("GitHub call")),
             patch("builtins.input", side_effect=self.person(answers)),
             patch("builtins.print", side_effect=lambda *a, **_: out.append(" ".join(map(str, a)))),
         ):
@@ -66,16 +66,12 @@ class Cancelled(CommandLine):
     def test_a_closed_preview_stays_dead_when_it_is_reopened(self):
         self.tick()
         self.comment("/approve " + self.code())
-        body = self.repo.bodies[1]
-        self.repo.bodies[1] = ""  # how the adapter reads a closed or edited issue
-        self.tick()
-        told = self.mail[-1][2]
-        self.repo.bodies[1] = body
-        for hours in (1, 2, 30):
+        self.repo.by_hank.add(1)  # GitHub keeps the closing in the issue's history, also after he reopens it
+        for hours in (0, 1, 2, 30):
             self.tick(SUNDAY + timedelta(hours=hours))
         self.assertEqual(self.web.sent, [])
         self.assertEqual(len(self.repo.titles), 1)  # and no new one until Hank asks
-        self.assertIn("can never be used again", told)
+        self.assertIn("even if the issue is reopened", self.mail[-1][2])
 
     def test_a_failed_github_read_cancels_nothing(self):
         self.tick()
@@ -93,7 +89,7 @@ class Cancelled(CommandLine):
         self.tick()
         self.assertEqual(len(self.web.sent), 32)
         self.web.fail.clear()
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(1)
         self.tick()
         self.assertEqual((len(self.web.sent), self.web.schedules), (32, {}))
         self.assertEqual(self.data["previews"][0]["state"], "cancelled")
@@ -104,7 +100,7 @@ class Cancelled(CommandLine):
         with patch("social.planner.BOOK", "https://example.org/new"):
             self.tick()
             self.assertEqual(self.web.sent, [])
-        self.assertEqual(self.data["previews"][0]["state"], "cancelled")
+        self.assertEqual(self.data["previews"][0]["state"], "outdated")
         self.tick()
         self.assertEqual(self.web.sent, [])
 
@@ -115,8 +111,12 @@ class Cancelled(CommandLine):
         self.tick()
         with patch("social.planner.BOOK", "https://example.org/new"):
             self.tick()
-        self.assertEqual((self.data["previews"][0]["state"], len(self.web.schedules)), ("cancelled", 32))
-        self.assertIn("18 of the week's posts are already in Blotato", self.mail[-1][2])
+        self.assertEqual((self.data["previews"][0]["state"], len(self.web.schedules)), ("outdated", 32))
+        self.assertIn("32 of the week's posts are already in Blotato", self.mail[-1][2])
+        self.assertEqual(self.repo.open(), [1])  # and closing it still stops them
+        self.repo.by_hank.add(1)
+        self.tick()
+        self.assertEqual(self.web.schedules, {})
 
 
 class NewPreview(CommandLine):
@@ -155,7 +155,7 @@ class NewPreview(CommandLine):
     def test_the_same_week_again_never_reuses_a_code(self):
         self.tick()
         self.comment("/approve " + self.code())
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(1)
         self.tick()
         self.assertEqual(self.cli("new-preview")[0], 0)
         self.screened = 0  # the same photos and the same captions again
@@ -515,7 +515,7 @@ class BrokenSettings(CommandLine):
         with patch("social.cli.secret", side_effect=MissingKey("BLOTATO_API_KEY is not in Keychain")):
             with State(self.root) as store:
                 api = Blotato(lambda: cli.secret("BLOTATO_API_KEY"))
-                self.assertFalse(Cycle(self.cfg, store, api, lambda: self.repo, None, lambda: self.now).run())
+                self.assertFalse(Cycle(self.cfg, store, api, lambda _: self.repo, None, lambda: self.now).run())
         self.assertIn("BLOTATO_API_KEY is not in Keychain", str(self.mail))
 
 
@@ -964,7 +964,7 @@ class OnHold(CommandLine):
         self.assertEqual(len(self.web.sent), 35)
 
     def test_closing_the_issue_stops_it(self):
-        self.repo.bodies[1] = ""
+        self.repo.by_hank.add(1)
         self.tick(SUNDAY + timedelta(hours=1))
         del self.web.schedules["mine"]
         self.tick(SUNDAY + timedelta(hours=5))

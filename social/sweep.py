@@ -261,6 +261,21 @@ def match(w, platform, row):
     return 2 * (row.get("media") in w.urls) + same_time(w.time, row["due"])
 
 
+def may_wait(api, data, rows):
+    """Whether one of these posts may still go out.
+
+    A post without its saved ID in the calendar may be any post on its account that the ledger does not know,
+    moved to any time, unless Blotato says that it went out or failed.
+    """
+    calendar, ids = waiting(api), {row.get("schedule") for row in data["posts"].values()}
+    here, strange = {w.id for w in calendar}, [w for w in calendar if w.id not in ids]
+    return any(
+        row.get("schedule") in here
+        or any(w.platform == key.split("/")[2] and (w.place == row.get("to") or None in (w.place, row.get("to")))
+               for w in strange) and outcome(api, row) not in ("published", "failed")
+        for key, row in rows.items())
+
+
 def take_back(store, api, rows):
     """Delete a closed week's posts. rows: {ledger key: row}. Returns [(key, outcome, line for Hank)].
 

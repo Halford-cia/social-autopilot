@@ -209,7 +209,7 @@ class Repo:
 
     def __init__(self):
         self.titles, self.bodies, self.comments, self.files = {}, {}, {}, {}
-        self.closed, self.written = set(), 0
+        self.closed, self.by_hank, self.edited, self.written = set(), set(), set(), 0
 
     def ensure(self, title, body):
         if title not in self.titles:
@@ -217,11 +217,24 @@ class Repo:
             self.bodies[self.titles[title]] = body
         return self.titles[title]
 
+    def check(self, approver):
+        pass
+
     def read(self, number):
-        return self.bodies[number], self.comments.get(number, [])
+        if number in self.by_hank:  # for good, also if he opens it again
+            return dict(closed=True)
+        return dict(closed=False, open=number not in self.closed, comments=self.comments.get(number, []),
+                    body=None if number in self.edited else self.bodies[number])
 
     def close(self, number):
         self.closed.add(number)
+
+    def reopen(self, number):
+        self.closed.discard(number)
+
+    def open(self):
+        """The issues Hank sees open."""
+        return sorted(set(self.titles.values()) - self.closed - self.by_hank)
 
     def link(self, number):
         return f"https://github.example.invalid/owner/ops/issues/{number}"
@@ -281,7 +294,7 @@ class Mini(Case):
     def tick(self, now=None):
         self.now = now or self.now
         with State(self.root) as store:
-            ok = Cycle(self.cfg, store, Blotato("fixture"), lambda: self.repo, DemoWriter(), lambda: self.now).run()
+            ok = Cycle(self.cfg, store, Blotato("fixture"), lambda _: self.repo, DemoWriter(), lambda: self.now).run()
             self.data = store.data
         return ok
 

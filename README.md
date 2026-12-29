@@ -48,19 +48,24 @@ These are the only two forms. The Mini reads the issue every 15 minutes. It then
 - **An approval is final.** Later comments change nothing, and an email says so. **Deleting or editing a comment never stops a week.**
 - To leave out one feed only, approve the week, then delete that one post in Blotato's calendar. Change the words or time of a post there too.
 - A late approval schedules only the posts still at least 5 minutes away.
-- If one brand cannot be drafted, the other brand's preview opens alone at 6 PM on Sunday. The late brand gets its own preview if it is ready by Monday.
+- If one brand cannot be drafted, the other brand's preview opens alone at 6 PM on Sunday. If the late brand is ready by Monday, a new issue replaces that one. It has the late brand, and the first brand too if that was not approved yet. Approve it with its own line.
 
 ### Stop or change an approved week
 
-**Close the issue.** At its next check the Mini:
+**Close the week's issue.** At its next check the Mini:
 
-1. schedules nothing more from that preview, for good, also if the issue is reopened;
-2. deletes every post of that week that still waits in Blotato's calendar, also those you moved or reworded, and those from an earlier preview of the same week;
-3. emails you, for each brand, what became of each post.
+1. schedules nothing more of that week, for good, also if the issue is reopened;
+2. deletes every post of that week that still waits in Blotato's calendar: both brands, whatever preview it came from, also those you moved or reworded;
+3. sends one email for each brand that says what became of its posts, or **Nothing was waiting**.
 
-This works until the week is over and none of its posts waits any more. So leave the issue open as long as the posts should go out. Editing the issue's text does the same as closing it. Deleting the issue does not: the Mini only reports that it cannot read it.
+**If the two emails do not come within 30 minutes, delete the posts in Blotato's calendar yourself.**
 
-Then [ask for a new preview](#get-a-new-preview) if you want another version of the week.
+- **Only closing does this.** Editing the issue or a comment stops nothing. An edited preview cannot be approved any more, and an email says so if you try. An approval it already has stays valid.
+- **Each week has one open issue** as long as any of its posts waits. When a new preview replaces it, the Mini opens the new issue first and then closes the old one. If there is nothing new to approve, the old issue stays open. When the week is over and nothing waits any more, the Mini closes the issue itself. On Sundays the next week's issue is open as well: check the date in the title.
+- So leave the issue open as long as the posts should go out.
+- No setting in `config.json` can prevent this. It needs only the Mini's GitHub login and Blotato. If one of them fails, or you deleted the issue, an email says **closing the issue will not work now, delete the posts in Blotato**.
+
+Then [ask for a new preview](#get-a-new-preview) if you want another version of the week. Until you do, that week gets no other preview.
 
 - If a post goes out in less than 15 minutes, or the Mini is paused or off, delete it in Blotato's calendar yourself.
 - The Mini knows each of its posts by Blotato's own ID, and deletes by that ID only. If the ID is missing or no longer in the calendar, the email says **NOT SURE**: nothing was deleted, and the slot stays taken. Look for the post in Blotato's calendar and on the platform, and delete it there yourself.
@@ -74,7 +79,7 @@ Then [ask for a new preview](#get-a-new-preview) if you want another version of 
 .venv/bin/python -m social.cli new-preview
 ```
 
-Use it after you closed a preview, or after correcting an account. The old preview's code can no longer approve anything. The new one arrives by email after the next cycle, and it needs its own approval.
+Use it after you closed a preview, or after correcting an account. The old preview's code can no longer approve anything, but its issue still stops the week until the new one is there. The new one arrives by email after the next cycle, and it needs its own approval.
 
 If you closed the old issue first, the whole rest of the week is offered again. If you did not, posts already in Blotato stay there and are not offered again. The same goes for posts marked **UNKNOWN** or **NOT SURE**, or taken out for permission. The new preview lists all of these at the top, and so does the email after its approval. Posts that were left out, held or refused are offered again while their time is still ahead. The command takes the latest week; for another one add its Monday, such as `--week 2026-11-30`.
 
@@ -94,7 +99,7 @@ By job number, `remove` finds the photos that were approved under that job and t
 
 `remove` blocks the photos the Mini has already used or drafted, not the whole job. Only removing the label keeps the job's other photos out.
 
-Taking posts down needs only the ledger and the Blotato and CompanyCam keys. No setting has a hidden default. If one is missing, blank, misspelled or wrong, drafting and scheduling stop and an email names it. Until it is corrected, the permission check goes on with the last good label, whatever `config.json` says.
+Taking posts down needs only the ledger and the Blotato and CompanyCam keys. No setting has a hidden default. If one is missing, blank, misspelled or wrong, drafting and scheduling stop and an email names it. Until it is corrected, the permission check goes on with the last good label, whatever `config.json` says, and closing a week's issue still stops the week.
 
 Permission belongs to the photo, wherever it is filed now. A photo that was moved to another job, changed, retagged, deleted or not found since the approval counts as withdrawn, even if its new job has the label. It needs a new preview.
 
@@ -296,7 +301,7 @@ An older ledger does not know the posts made after the backup. The Mini notices 
 2. Put the whole `ledger` folder back, photos included.
 3. Run `.venv/bin/python -m social.cli compare`. It lists each waiting post that the ledger does not account for, with its feed and time. It also reads what was published since, so that nothing goes out a second time.
 4. In Blotato's calendar, delete the posts on that list that the Mini made. Run `compare` again. If only posts are left that you made, copied or moved there yourself, answer `yes` to keep them. One marked **fills the approved slot** takes the place of that post, also at another time. If you reworded a post, the Mini may not recognize it and would post its slot again: delete it before you answer, and reword the one the Mini makes. Posts marked **PHOTO UNKNOWN** cannot be kept, because the Mini could not withdraw them. It is finished when it says **COMPARED**.
-5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week. If the backup is older than your approval, the Mini reads your latest comment on the preview again, so check that it is the approval you want.
+5. Run `remove` again for any photo removed since the backup. If you ran `new-preview` since, run it again for that week, and close any other open issue of that week once the new one arrives: the Mini does not know it. If the backup is older than your approval, the Mini reads your latest comment on the preview again, so check that it is the approval you want.
 6. Resume with `launchctl enable` and `launchctl bootstrap`, as above. If the week was approved, the Mini schedules the deleted posts again by itself, under the same approval.
 
 If you resume without step 3, the Mini compares by itself. It goes on if nothing is unknown, and otherwise emails the list and waits.
@@ -307,7 +312,7 @@ Until a listed post is deleted, the Mini may not withdraw it if its job loses th
 
 ## How it behaves
 
-**Captions.** Claude Sonnet 5.5 arranges reviewed facts, and each caption must match the reviewed wording exactly. Prices, review counts and testimonials are not used. Acacia captions also pass the banned-claim scanner in the Acacia repository. If an update of this tool changes a caption after the preview was made, the preview is cancelled and Hank gets an email.
+**Captions.** Claude Sonnet 5.5 arranges reviewed facts, and each caption must match the reviewed wording exactly. Prices, review counts and testimonials are not used. Acacia captions also pass the banned-claim scanner in the Acacia repository. If an update of this tool changes a caption after the preview was made, the preview can no longer be approved and Hank gets an email. Posts already in Blotato stay, and closing the issue still stops them.
 
 **Photos.** Files with location or descriptive metadata are refused. A local vision model screens for faces, house numbers, signs, readable text, plates and identifiable homes, then Apple's face and person detectors check the final JPEG. Any doubt rules the photo out. Screening can miss things, so look at the photos. A day without a cleared photo has no Instagram post, and the other feeds get the text alone.
 

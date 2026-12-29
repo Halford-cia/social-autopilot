@@ -14,10 +14,15 @@ class Issues:
             raise ValueError("Set the private operations repository")
         self.base = "repos/" + repo
         self.web = "https://github.com/" + repo
-        if self.api(self.base)["private"] is not True:
-            raise ValueError("Use a private repository for approvals")
         self.actor = self.api("user")["id"]
         self.cache = None
+
+    def check(self, approver):
+        """Needed before a preview is written or approved. Reading a closing needs only the login."""
+        if self.api(self.base)["private"] is not True:
+            raise ValueError("Use a private repository for approvals")
+        if self.actor == approver:
+            raise ValueError("Use a distinct bot identity for the Mini")
 
     def api(self, endpoint, body=None, paginate=False, method="POST"):
         args = ["gh", "api", endpoint]
@@ -57,6 +62,9 @@ class Issues:
     def close(self, number):
         self.api(f"{self.base}/issues/{number}", {"state": "closed"}, method="PATCH")
 
+    def reopen(self, number):
+        self.api(f"{self.base}/issues/{number}", {"state": "open"}, method="PATCH")
+
     def link(self, number):
         return f"{self.web}/issues/{number}"
 
@@ -78,17 +86,15 @@ class Issues:
         return f"{self.web}/blob/HEAD/{path}"
 
     def read(self, number):
-        """Issue body and comments, each with the author's numeric ID and whether anyone edited it.
+        """What Hank did with an issue: {"closed", "open", "body", "comments"}.
 
-        REST comments expose no editor, so moderators' edits are read from GraphQL. A comment counts
-        as unedited only when GitHub reports no edit time, no editor and no creation edit. The bot
-        never edits an issue's text, so the body is returned only under the same test: an edited
-        preview reads as empty, and so does an issue that is closed or was ever closed. The caller then
-        takes the week down. So a read that fails, does not report all of this, or finds an issue that
-        this login did not write raises instead, and is tried again.
+        closed: anyone but the Mini has closed it, now or ever. Only this takes posts down, so it does not depend
+        on the text, and the Mini's own closing is told apart by who did it. body: None if the text was ever
+        edited. A comment counts as unedited only when GitHub reports no edit time, no editor and no creation
+        edit. An answer that is unclear about closing raises, and is tried again.
         """
         owner, name = self.base.split("/")[1:3]
-        comments, cursor, body = [], None, ""
+        comments, cursor = [], None
         for _ in range(50):
             data = self.api(
                 "graphql",
@@ -97,14 +103,12 @@ class Issues:
             if data.get("errors"):
                 raise RuntimeError("GitHub operation failed")
             issue = data["data"]["repository"]["issue"]
-            if (issue.get("author") or {}).get("databaseId") != self.actor:
-                raise RuntimeError("The preview was not written by this GitHub login")
-            closings = issue["timelineItems"]["nodes"]
-            if {"lastEditedAt", "editor", "includesCreatedEdit"} - issue.keys():
-                raise RuntimeError("GitHub did not report the edits")
-            if issue["state"] != "OPEN" or closings or not unedited(issue):
-                return "", []
-            body = issue["body"]
+            author = (issue.get("author") or {}).get("databaseId")
+            closings = {(e.get("actor") or {}).get("databaseId") for e in issue["timelineItems"]["nodes"]}
+            if closings - {author}:
+                return dict(closed=True)
+            if author != self.actor or issue["state"] != "OPEN" and not closings:
+                raise RuntimeError("GitHub's answer is not clear, or this login did not write the preview")
             block = issue["comments"]
             for c in block["nodes"]:
                 comments.append(
@@ -117,7 +121,8 @@ class Issues:
                     }
                 )
             if not block["pageInfo"]["hasNextPage"]:
-                return body, comments
+                return dict(closed=False, open=issue["state"] == "OPEN", comments=comments,
+                            body=issue["body"] if unedited(issue) else None)
             cursor = block["pageInfo"]["endCursor"]
         raise RuntimeError("GitHub operation failed")
 
@@ -131,7 +136,7 @@ ACTOR = "...on User{databaseId} ...on Bot{databaseId}"
 READ = (
     "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name)"
     "{issue(number:$number){body state lastEditedAt includesCreatedEdit editor{login} author{" + ACTOR + "}"
-    " timelineItems(first:1,itemTypes:[CLOSED_EVENT]){nodes{__typename}}"
+    " timelineItems(last:100,itemTypes:[CLOSED_EVENT]){nodes{...on ClosedEvent{actor{" + ACTOR + "}}}}"
     " comments(first:100,after:$after)"
     "{pageInfo{hasNextPage endCursor} nodes{id body createdAt lastEditedAt includesCreatedEdit"
     " editor{login} author{" + ACTOR + "}}}}}}"

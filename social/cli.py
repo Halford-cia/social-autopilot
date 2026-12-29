@@ -85,13 +85,6 @@ def accounts():
                 print("  ", sub["id"], sub["name"])
 
 
-def approvals_repo(cfg):
-    issues = Issues(cfg["operationsRepo"])
-    if issues.actor == cfg["approverId"]:
-        raise ValueError("Use a distinct bot identity for the Mini")
-    return issues
-
-
 def check_accounts(cfg, api):
     """Compare config.json with Blotato. It reads only, and needs neither the ledger nor an answer."""
     complete = True
@@ -258,7 +251,8 @@ def run(args):
         with State(DATA / "ledger") as store:
             week = request_preview(store, now().date(), args.week and args.week.isoformat())
         print(f"The preview for the week of {week} is replaced. The new one comes by email after the next cycle. If "
-              "the Mini is paused, resume it first." if week else "There is no preview of a coming week to replace.")
+              "the Mini is paused, resume it first. Until then the old issue stays open: closing it still stops the "
+              "week." if week else "There is no preview of a coming week to replace.")
         return 0 if week else 1
     api = Blotato(lambda: secret("BLOTATO_API_KEY"))
     if args.command == "compare":
@@ -275,7 +269,7 @@ def run(args):
         return check_accounts(cfg, api)
     with State(DATA / "ledger") as store:
         writer = None if problem else Claude(cfg["claude"], store)
-        cycle = Cycle(cfg, store, api, lambda: approvals_repo(cfg), writer, problem=problem)
+        cycle = Cycle(cfg, store, api, Issues, writer, problem=problem)
         if args.command == "tick":
             return 0 if cycle.run() else 1
         return check_permissions(cycle, store)

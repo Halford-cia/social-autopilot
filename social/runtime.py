@@ -18,13 +18,14 @@ from .mail import flush, queue_email, valid_address
 from .media import media_picker, photo_ref, recheck_company, recheck_repo
 from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
-from .sweep import OPEN, end_hold, listed, observe, strangers, sweep, take_back, waiting
+from .sweep import OPEN, end_hold, listed, may_wait, observe, strangers, sweep, take_back, waiting
 from .workflow import LEAD, BadApproval, approval, close_out, schedule
 from .writing import write_week
 
 LEDGER = {
     "drafts": {},  # brand/week: captions, then the batch
-    "previews": [],  # one per issue: week, brands, code, exact body, state, the photo under each post number
+    "previews": [],  # one per issue: week, brands, code, exact body, state, its repository, the comments already
+    # answered, the photo under each post number. "shut": the Mini has closed the issue and reads it no more
     "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
     "uploads": {},  # brand/date/approved photo: its Blotato address
     "ties": {},  # Blotato address: the photo and job behind it, and its slot. Nothing ever removes one
@@ -257,8 +258,9 @@ class Cycle:
 
     def __init__(self, cfg, store, api, issues=None, writer=None, clock=lambda: datetime.now(CT), problem=None):
         self.cfg, self.store, self.api, self.writer, self.clock = cfg, store, api, writer, clock
-        self.open_issues = issues  # called on first use, after the permission sweep
-        self.issues = None
+        self.open_issues, self.repos = issues, {}  # called with a repository's name, after the permission sweep
+        self.issues = None  # for writing and approving: needs good settings. Reading a closing does not
+        self.clear = set()  # weeks whose issues were read in this cycle, and that Hank did not stop
         self.failed = False
         self.found, self.fetched = {}, False
         self.problem = problem  # what is wrong with config.json: then only withdrawals run
@@ -272,6 +274,10 @@ class Cycle:
 
     def run(self):
         self.step("permission sweep", self.permissions)
+        if not self.problem:
+            self.step("approvals repository", self.connect)
+        for week in sorted({p["week"] for p in self.store.data["previews"]}):
+            self.look_for_closing(week)
         if self.problem:
             self.broken_settings()
         else:
@@ -285,7 +291,8 @@ class Cycle:
             BRANDS,
             "config.json needs attention",
             f"The Mini cannot use its settings: {self.problem}.\n\nNothing is drafted, approved or scheduled until "
-            f"config.json is corrected. {self.check_goes_on()}, and `remove` still works.",
+            f"config.json is corrected. {self.check_goes_on()}. Closing a week's issue still stops the week, and "
+            "`remove` still works.",
             once=f"{self.today}/settings/{self.problem}",
         )
 
@@ -295,18 +302,20 @@ class Cycle:
 
     def everything_else(self):
         self.step("calendar comparison", self.compare)
-        self.step("approvals repository", self.connect)
         if self.issues:
             self.step("approvals", self.approvals)
             self.step("weekly draft", self.weekly)
+        self.step("finished weeks", self.finish)
         for brand in BRANDS:
             self.step("inbox", self.inbox, brand, brands=[brand])
         self.step("photo cleanup", self.purge)
 
     def connect(self):
-        self.issues = self.open_issues()
+        issues = self.github({})
+        issues.check(self.cfg["approverId"])
+        self.issues = issues
 
-    def step(self, name, run, *args, brands=BRANDS):
+    def step(self, name, run, *args, brands=BRANDS, alarm=None):
         try:
             return run(*args)
         except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
@@ -315,10 +324,11 @@ class Cycle:
             status += f": {exc}" if isinstance(exc, MissingKey) else ""
             self.tell(
                 brands,
-                f"{name} needs attention",
+                alarm or f"{name} needs attention",
                 f"The {name} step stopped ({type(exc).__name__}{status}). The Mini tries again every 15 minutes. "
-                "This email comes once a day while it lasts. If a post must not go out meanwhile, delete it in "
-                "Blotato's calendar.",
+                "This email comes once a day while it lasts. "
+                + ("Until it works again, closing the issue stops nothing. " if alarm else "")
+                + "If a post must not go out meanwhile, delete it in Blotato's calendar: https://my.blotato.com",
                 once="/".join([str(self.today), *brands, name]),
             )
 
@@ -440,119 +450,168 @@ class Cycle:
     def batches(self, preview):
         return [self.store.data["drafts"][f"{b}/{preview['week']}"]["batch"] for b in preview["brands"]]
 
-    def approvals(self):
-        for preview in self.store.data["previews"]:
-            if preview["state"] in ("open", "approved", "done"):
-                self.step(f"approval of {preview['week']}", self.read_preview, preview, brands=preview["brands"])
-            if preview["state"] in ("cancelled", "replaced") and "shut" not in preview:
-                self.step(f"closed preview of {preview['week']}", self.end, preview, brands=preview["brands"])
+    def github(self, preview):
+        """The repository is saved with each issue: no change in config.json can hide a closing."""
+        repo = preview.get("repo") or self.cfg.get("operationsRepo")
+        if repo not in self.repos:
+            self.repos[repo] = self.open_issues(repo)
+        return self.repos[repo]
 
-    def rows(self, preview):
-        """The week's posts that went to Blotato, or may have, also under an earlier preview of that week."""
-        return {key: row for key, row in self.store.data["posts"].items() if row["status"] in OPEN
-                and in_week(key, preview["week"]) and key.split("/")[0] in preview["brands"]}
+    def previews(self, week):
+        return [p for p in self.store.data["previews"] if p["week"] == week]
 
-    def read_preview(self, preview):
-        """One look at the issue per cycle, until the week is over and none of its posts waits any more.
-        A failed look raises and is tried again; a closed or edited issue ends the preview for good."""
-        batches = self.batches(preview)
-        if max(map(last_slot, batches)) < self.clock():
-            if preview["state"] == "approved":
-                self.hand_over(preview)  # reports what was missed
+    def watched(self, week):
+        """The week's issues that the Mini has not closed itself. The last one stays open for Hank."""
+        return [p for p in self.previews(week) if "issue" in p and "shut" not in p]
+
+    def rows(self, week):
+        """The week's posts that went to Blotato, or may have: both brands, whatever preview they came from."""
+        return {key: row for key, row in self.store.data["posts"].items() if row["status"] in OPEN and in_week(key, week)}
+
+    def look_for_closing(self, week):
+        self.step(f"issue check for {week}", self.watch, week,
+                  alarm=f"closing the issue for {week} will not work now, delete the posts in Blotato")
+
+    def watch(self, week):
+        """Did Hank close an issue of this week? Asked in every cycle, also while the settings are wrong.
+
+        Any closing stops the whole week. Otherwise his comments are answered, and an issue that a newer one
+        replaced is closed. It is read once more after that, because Hank may have closed it just before.
+        """
+        previews = self.watched(week)
+        for preview in reversed(previews):  # an old issue that cannot be read must not hide a closing of the open one
+            github, number, old = self.github(preview), preview["issue"], preview is not previews[-1]
+            seen = github.read(number)
+            if self.issues and not seen["closed"] and seen["open"] == old:
+                (github.close if old else github.reopen)(number)  # reopen: only after a restored backup
+                seen = github.read(number)
+            if seen["closed"]:
+                self.stop(week)
                 return
-            ids = {row.get("schedule") for row in self.rows(preview).values()} - {None}
-            if not ids or not ids & {w.id for w in waiting(self.api)}:
-                preview["state"] = "over"
-                self.store.save()
-                return
-        self.open_preview(preview)
-        body, comments = self.issues.read(preview["issue"])
-        closed = body != preview["body"]
-        if closed or preview["state"] != "done" and identity(batches) != preview["code"]:
-            preview.update(state="cancelled", down=closed)
-            self.store.save()
-            return
-        mine = [c for c in comments if (c.get("user") or {}).get("id") == self.cfg["approverId"]]
-        if preview["state"] == "open" and mine:
-            self.approve(preview, batches, mine)
-        elif "approval" in preview:
-            self.too_late(preview, mine)
-        if preview["state"] == "approved":
-            self.hand_over(preview)
+            if self.issues:
+                self.step(f"approval of {week}", self.answer, preview, seen, brands=preview["brands"])
+                if old:
+                    preview["shut"] = True
+                    self.store.save()
+        self.clear.add(week)
 
-    def approve(self, preview, batches, mine):
-        """Hank's latest comment is an approval or it is not. Once one is used, no comment counts any more."""
-        try:
-            drop = approval(mine[-1], preview["code"], [day["id"] for batch in batches for day in batch["days"]])
-        except BadApproval as exc:
-            self.tell(
-                preview["brands"],
-                f"your comment on the week of {preview['week']} was not used",
-                f"{exc}\n\nThe preview: {self.issues.link(preview['issue'])}",
-                once=f"{preview['code']}/{fingerprint(mine[-1:])}",
-            )
-            return
-        preview.update(state="approved", approval=dict(drop=drop, seen=fingerprint(mine)))
+    def stop(self, week):
+        """Nothing more of this week is scheduled from any preview there is, and what waits in Blotato comes down by
+        its saved ID. The closed issue is read again in every cycle, so this repeats until nothing is left."""
+        previews, redraft = self.previews(week), self.store.data["redraft"]
+        if week in redraft and any(p["state"] != "replaced" for p in previews):
+            redraft.remove(week)  # asked for before the issue that Hank closed now
+        if week not in redraft:
+            for preview in previews:
+                preview["state"] = "cancelled"
         self.store.save()
-
-    def too_late(self, preview, mine):
-        if fingerprint(mine) != preview["approval"]["seen"]:
-            self.tell(
-                preview["brands"],
-                f"the week of {preview['week']} is approved, and your comment changed nothing",
-                "An approval is final. What you wrote, edited or deleted on the preview since then has no effect: the posts "
-                "you approved still go out.\n\n"
-                f"To stop them, close the preview's issue: {self.issues.link(preview['issue'])}\n"
-                "At its next check the Mini then deletes the week's posts that still wait in Blotato. For another version, "
-                f"run this on the Mini after that:\n{CLI} new-preview --week {preview['week']}\n\n"
-                "To change or delete one post, use Blotato's calendar: https://my.blotato.com",
-                once=f"{preview['code']}/late/{fingerprint(mine)}",
-            )
-
-    def end(self, preview):
-        """A cancelled or replaced preview. If its issue was closed, the week's waiting posts come out of Blotato's
-        calendar, by their saved IDs. This repeats until none is left there."""
-        if "down" not in preview:  # replaced: was it closed first? Asked before the Mini closes it itself
-            preview["down"] = "issue" in preview and self.issues.read(preview["issue"])[0] != preview["body"]
-            self.store.save()
-        rows = self.rows(preview)
-        found = take_back(self.store, self.api, rows) if preview["down"] and rows else []
-        for brand in preview["brands"] if preview["down"] or preview["state"] == "cancelled" else ():
-            self.tell_end(preview, brand, [f for f in found if f[0].startswith(brand + "/")])
+        rows = self.rows(week)
+        found = take_back(self.store, self.api, rows) if rows else []
+        for brand in BRANDS:
+            self.tell_stop(week, brand, previews[-1]["code"], [f for f in found if f[0].startswith(brand + "/")])
         self.store.save()
         if any(outcome == "NOT DELETED" for _, outcome, _ in found):
             self.failed = True
             return
-        if "issue" in preview:
-            self.issues.close(preview["issue"])
-        preview["shut"] = True
-        self.store.save()
+        for preview in self.watched(week):
+            self.github(preview).close(preview["issue"])
+            preview["shut"] = True
+            self.store.save()
+        self.clear.add(week)
 
-    def tell_end(self, preview, brand, found):
+    def tell_stop(self, week, brand, code, found):
         """One email per brand, and another only if a post has news. Each post and outcome is remembered by itself."""
-        code, week, mailed = preview["code"], preview["week"], self.store.data["mailed"]
+        mailed = self.store.data["mailed"]
         news = {f"{code}/{key}/{outcome}": line for key, outcome, line in found}
         news = {mark: line for mark, line in news.items() if mark not in mailed}
         if not news and f"{code}/{brand}/cancelled" in mailed:
             return
         mailed.update({mark: True for mark in [*news, f"{code}/{brand}/cancelled"]})  # saved together with the email
-        rows = [row["status"] for key, row in self.store.data["posts"].items()
-                if in_week(key, week) and key.startswith(brand + "/")]
-        text = [("Its GitHub issue was closed or edited." if preview["down"] else
-                 "The tool was updated and its wording is no longer what the preview shows.")
-                + " Nothing more from this preview is scheduled. It can never be used again, even if it is reopened."]
-        if news:
-            text.append("\n".join(news.values()))
-        elif preview["down"]:
-            text.append("The Mini knows of no post of it that was waiting in Blotato.")
-        if preview["down"] and (public := rows.count("published")):
+        text = ["Its GitHub issue was closed. Nothing more of this week is scheduled, even if the issue is reopened.",
+                "\n".join(news.values()) or "Nothing was waiting in Blotato."]
+        if public := sum(row["status"] == "published" for key, row in self.store.data["posts"].items()
+                         if in_week(key, week) and key.startswith(brand + "/")):
             text.append(f"{public} of the week's posts are already public and stay. Take them down on the platform if you must.")
-        if not preview["down"] and (sent := sum(status in OPEN for status in rows)):
-            text.append(f"{sent} of the week's posts are already in Blotato, or may be, and stay there. Delete them in its "
-                        "calendar if they must not go out.")
-        text.append(f"For a new preview of that week, run this on the Mini:\n{CLI} new-preview --week {week}"
-                    if preview["state"] == "cancelled" else "The new preview you asked for comes by email.")
+        text.append("The new preview you asked for comes by email." if week in self.store.data["redraft"] else
+                    f"For a new preview of that week, run this on the Mini:\n{CLI} new-preview --week {week}")
         self.tell([brand], f"the week of {week} is cancelled", "\n\n".join(text))
+
+    def stop_line(self, week):
+        """How to stop what waits, with the link to the one issue that is open."""
+        last = [p for p in self.previews(week) if "issue" in p][-1]
+        return ("To stop the whole week for both brands, close its issue. The posts still waiting are then deleted: "
+                + self.github(last).link(last["issue"]))
+
+    def answer(self, preview, seen):
+        """Hank's comments. While the preview is open his latest one is an approval or it is not. Once one is used,
+        or the preview is replaced, no comment counts any more. Each change is answered once."""
+        week = preview["week"]
+        mine = [c for c in seen["comments"] if (c.get("user") or {}).get("id") == self.cfg["approverId"]]
+        said, still_open = fingerprint(mine), preview["state"] == "open"
+        if said == preview.get("heard", None if still_open else said):
+            return
+        preview["heard"] = said
+        if not still_open:
+            self.tell(
+                preview["brands"],
+                f"the week of {week}: your comment changed nothing",
+                "An approval is final, and a preview that was replaced or is out of date approves nothing. What you wrote, "
+                "edited or deleted there has no effect: posts that already wait in Blotato still go out.\n\n"
+                f"{self.stop_line(week)}\n\nFor another version, run this on the Mini after that:\n"
+                f"{CLI} new-preview --week {week}\n\n"
+                "To change or delete one post, use Blotato's calendar: https://my.blotato.com",
+            )
+        elif mine:
+            try:
+                if seen["body"] != preview["body"]:
+                    raise BadApproval("The preview's text was edited on GitHub, so it cannot be approved any more and "
+                                      "nothing was scheduled. For a fresh one, run this on the Mini:\n"
+                                      f"{CLI} new-preview --week {week}")
+                numbers = [day["id"] for batch in self.batches(preview) for day in batch["days"]]
+                preview.update(approval=dict(drop=approval(mine[-1], preview["code"], numbers)), state="approved")
+            except BadApproval as exc:
+                self.tell(preview["brands"], f"your comment on the week of {week} was not used",
+                          f"{exc}\n\nThe preview: {self.github(preview).link(preview['issue'])}")
+        self.store.save()
+
+    def approvals(self):
+        for preview in self.store.data["previews"]:
+            if preview["state"] in ("open", "approved"):
+                self.step(f"approval of {preview['week']}", self.go_on, preview, brands=preview["brands"])
+
+    def go_on(self, preview):
+        """Schedule an approved preview, if its week's issues were read in this cycle and none was closed."""
+        self.open_preview(preview)
+        week = preview["week"]
+        if week not in self.clear and not self.ended(week):
+            return
+        if identity(self.batches(preview)) != preview["code"]:
+            preview["state"] = "outdated"
+            self.tell(
+                preview["brands"],
+                f"the preview for the week of {week} is out of date",
+                "The tool was updated and its wording is no longer what the preview shows. Nothing more from this preview "
+                f"is scheduled. {len(self.rows(week))} of the week's posts are already in Blotato, or may be, and still go "
+                f"out. {self.stop_line(week)}\n\nFor a new preview, run this on the Mini:\n{CLI} new-preview --week {week}",
+            )
+        elif preview["state"] == "approved":
+            self.hand_over(preview)
+
+    def ended(self, week):
+        return self.today >= date.fromisoformat(week) + timedelta(days=7)
+
+    def finish(self):
+        """Close the issue of a past week once none of its posts can still wait. Until then closing it stops them."""
+        for week in sorted({p["week"] for p in self.store.data["previews"]}):
+            previews = self.watched(week)
+            if (not previews or not self.ended(week) or any(p["state"] == "approved" for p in self.previews(week))
+                    or may_wait(self.api, self.store.data, self.rows(week))):
+                continue
+            for preview in previews:
+                preview.update(state="over", shut=True)
+            self.store.save()
+            for preview in previews:
+                self.github(preview).close(preview["issue"])
 
     def earlier(self, week, brands=BRANDS, own=()):
         """What earlier previews of this week already did, unknown outcomes first."""
@@ -598,9 +657,7 @@ class Cycle:
         lines.append(f"{BRANDS[brand]}: {count} posts are scheduled in Blotato.")
         if earlier := self.earlier(preview["week"], [brand], own):
             lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
-        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com",
-                  "To stop the whole week, close the preview's issue. Its posts still waiting are then deleted: "
-                  + self.issues.link(preview["issue"])]
+        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com", self.stop_line(preview["week"])]
         if numbers := [n for n in sorted(preview["photos"]) if n.startswith(PREFIX[brand])]:
             lines.append(f"To take out a photo, for example {numbers[0]}, run this on the Mini: "
                          f"{CLI} remove {preview['code']} {numbers[0]}")
@@ -673,13 +730,13 @@ class Cycle:
     def weekly(self):
         start, asked = self.target_week(), [date.fromisoformat(w) for w in self.store.data["redraft"]]
         for week in asked:
-            if any(p["week"] == week.isoformat() and p["state"] == "replaced" and "shut" not in p
-                   for p in self.store.data["previews"]):
-                continue  # posts of the closed one still have to come down
-            if self.today >= week + timedelta(days=7) or self.prepare(week):
+            if self.watched(week.isoformat()) and week.isoformat() not in self.clear:
+                continue  # its issue could not be read, or posts of a closed one still have to come down
+            if self.ended(week.isoformat()) or self.prepare(week):
                 self.store.data["redraft"].remove(week.isoformat())
                 self.store.save()
-        if start and start not in asked:
+        # After a closing only Hank asks for another preview, also of a brand that was not in the closed one.
+        if start and start not in asked and not any(p["state"] == "cancelled" for p in self.previews(start.isoformat())):
             self.prepare(start)
 
     def prepare(self, start):
@@ -688,11 +745,8 @@ class Cycle:
         for brand in BRANDS:
             if "batch" not in drafts.get(f"{brand}/{week}", {}):
                 self.step("draft", self.draft, brand, start, brands=[brand])
-        # A cancelled preview still counts as shown: only Hank asks for another one.
-        shown = {
-            b for p in self.store.data["previews"] if p["week"] == week and p["state"] != "replaced"
-            for b in p["brands"]
-        }
+        # One that is out of date still counts as shown: only Hank asks for another one.
+        shown = {b for p in self.previews(week) if p["state"] != "replaced" for b in p["brands"]}
         ready = [b for b in BRANDS if "batch" in drafts.get(f"{b}/{week}", {})]
         empty = [b for b in ready if not has_posts(drafts[f"{b}/{week}"]["batch"])]
         fresh = [b for b in ready if b not in shown and b not in empty]
@@ -701,14 +755,20 @@ class Cycle:
                 BRANDS,
                 f"nothing left to approve for the week of {week}",
                 "Every post of that week was already handled, or its time has passed.\n\n"
-                + "\n".join(self.earlier(week)),
+                + "\n".join(self.earlier(week))
+                + (f"\n\n{self.stop_line(week)}" if self.watched(week) else ""),
                 once=f"{identity([drafts[f'{b}/{week}']['batch'] for b in empty])}/empty",
             )
         # One preview for both brands. If one brand cannot be drafted, the other stops waiting at 6 PM.
         waits = len(ready) < len(BRANDS) and self.today.weekday() == 6 and self.clock().astimezone(CT).hour < 18
         if fresh and not waits:
+            # One issue per week: a brand whose preview is not approved yet moves to the new one.
+            for old in self.previews(week):
+                if old["state"] == "open":
+                    fresh = [b for b in BRANDS if b in fresh or b in old["brands"]]
+                    old["state"] = "replaced"
             batches = [drafts[f"{b}/{week}"]["batch"] for b in fresh]
-            preview = dict(week=week, brands=fresh, code=identity(batches), state="open",
+            preview = dict(week=week, brands=fresh, code=identity(batches), state="open", heard=fingerprint([]),
                            body=render(batches, self.earlier(week)))
             preview["photos"] = {
                 day["id"]: dict(photo=photo_ref(source), project=source.get("project_id"))
@@ -718,6 +778,7 @@ class Cycle:
             self.store.data["previews"].append(preview)
             self.store.save()
             self.open_preview(preview)
+            self.look_for_closing(week)  # closes the issue this one replaces
             shown |= set(fresh)
         return shown | set(empty) >= set(BRANDS)
 
@@ -726,12 +787,14 @@ class Cycle:
             return
         title = f"Social · week of {preview['week']} · " + " + ".join(BRANDS[b] for b in preview["brands"])
         # The code is in the title, so a new preview never finds the issue of an old one.
-        preview["issue"] = self.issues.ensure(f"{title} · {preview['code']}", preview["body"])
+        preview.update(issue=self.issues.ensure(f"{title} · {preview['code']}", preview["body"]),
+                       repo=self.cfg["operationsRepo"])
         self.store.save()
         self.tell(
             preview["brands"],
             f"week of {preview['week']} is ready to approve",
-            f"See every post and approve the week here: {self.issues.link(preview['issue'])}",
+            f"See every post and approve the week here: {self.issues.link(preview['issue'])}"
+            + ("\n\nIt replaces the earlier issue of that week." if self.watched(preview["week"])[1:] else ""),
             once=f"{preview['code']}/ready",
         )
 
