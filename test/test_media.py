@@ -1,5 +1,6 @@
 """Photo screening, and the CompanyCam and repository sources behind it."""
 
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,7 @@ class EdenRepository(Case):
             pick = media_picker("eden", {"edenRepo": str(self.clone)})
             self.assertEqual(pick("cherry"), {
                 "jpeg": b"clean",
+                "sha": hashlib.sha256(b"clean").hexdigest(),
                 "source": {"kind": "repo", "path": "public/images/cherry-3.webp", "blob": blob_sha(self.webp)},
             })
             self.assertIsNone(pick("oak"))

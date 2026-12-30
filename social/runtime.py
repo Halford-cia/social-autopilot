@@ -18,9 +18,9 @@ from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, forget_daily, queue_email, valid_address
 from .media import media_picker, photo_ref, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render, slots
+from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, account, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
-from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, matches, message, name, past, sweep, take_down, today, told, waiting
+from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, had, matches, message, name, past, sweep, take_down, today, told, waiting
 from .workflow import LEAD, BadApproval, approval, close_out, schedule
 from .writing import write_week
 
@@ -180,18 +180,17 @@ def check_destinations(brand, cfg, api):
     for that ID, and for no other place under the same login. A destination that fails is left out and the
     rest keep working. A lookup that fails raises, so a Blotato outage is retried and never read as "missing".
     """
-    accounts = {item["id"]: item for item in api.get("/users/me/accounts")["items"]}
+    accounts = {(item.get("platform"), item["id"]): item for item in api.get("/users/me/accounts")["items"]}
     other = next(b for b in BRANDS if b != brand)
     resolved, problems = {}, []
     for platform, target in cfg["brands"][brand]["targets"].items():
         aid = target["accountId"]
-        account = accounts.get(aid) or {}
-        if account.get("platform") != platform:
+        if not (login := accounts.get((platform, aid))):
             problems.append((platform, "not connected"))
             continue
         names = []
         if platform == "instagram":
-            handle = str(account.get("username") or "").strip()
+            handle = str(login.get("username") or "").strip()
             name = "@" + handle if handle else ""
         else:
             subs = api.get("/users/me/accounts/" + quote(aid, safe="") + "/subaccounts")["items"]
@@ -405,7 +404,7 @@ class Cycle:
                     once=f"{self.today}/{brand}/{platform}",
                 )
             self.found[brand] = resolved
-            self.store.data["places"].update({place(target): brand for target in resolved.values()})
+            self.store.data["places"].update({account(p, target): brand for p, target in resolved.items()})
         return self.found[brand]
 
     # Permission
@@ -493,8 +492,9 @@ class Cycle:
         return [p for p in self.previews(week) if "issue" in p and "shut" not in p]
 
     def rows(self, week):
-        """The week's posts that went to Blotato, or may have: both brands, whatever preview they came from."""
-        return {key: row for key, row in self.store.data["posts"].items() if row["status"] in OPEN and in_week(key, week)}
+        """The week's posts that went to Blotato, or may have, from any preview. Of a withdrawn one a second can still wait."""
+        return {key: row for key, row in self.store.data["posts"].items()
+                if row["status"] in (*OPEN, "withdrawn") and in_week(key, week)}
 
     def look_for_closing(self, week):
         self.step(f"issue check for {week}", self.watch, week,
@@ -570,7 +570,7 @@ class Cycle:
             check["weeks"] = sorted({*check["weeks"], *(row["stopped"] for row in rows.values())})
         left = {mine[w.id] for w in calendar if w.id in mine}
         for key in rows.keys() - left:
-            if rows[key].get("deleted"):
+            if rows[key].get("deleted") and rows[key]["status"] in OPEN:
                 del data["posts"][key]
         self.store.save()
         self.failed |= bool(left)
@@ -644,8 +644,9 @@ class Cycle:
                 preview["brands"],
                 f"the preview for the week of {week} is out of date",
                 "The tool was updated and its wording is no longer what the preview shows. Nothing more from this preview "
-                f"is scheduled. {len(self.rows(week))} of the week's posts were already handed to Blotato and still go "
-                f"out. {self.stop_line(week)}\n\nFor a new preview, run this on the Mini:\n{CLI} new-preview --week {week}",
+                f"is scheduled. {sum(row['status'] in OPEN for row in self.rows(week).values())} of the week's posts were "
+                f"already handed to Blotato and still go out. {self.stop_line(week)}\n\nFor a new preview, run this on the "
+                f"Mini:\n{CLI} new-preview --week {week}",
                 only=(preview["code"], ["outdated"]),
             )
         elif preview["state"] == "approved":
@@ -748,7 +749,7 @@ class Cycle:
                 for post in pages(self.api.get, "/posts", source="all", limit=250, since=start.isoformat(),
                                   until=(start + timedelta(days=7)).isoformat()):
                     owner = ((post.get("account") or {}).get("subaccount") or {}).get("id")
-                    if owner == location and post["state"].get("type") != "failed":
+                    if owner == location and post.get("platform", "googlebusiness") == "googlebusiness" and post["state"].get("type") != "failed":
                         found[datetime.fromisoformat(post["postTime"]).astimezone(CT).date()] += 1
                 counts.append(found)
             return counts[0][day]
@@ -861,24 +862,24 @@ class Cycle:
         # A post that waits at one of this week's times, such as one Hank moved there, takes that one slot and no more.
         busy = {(w.place, datetime.fromisoformat(w.time)) for w in waiting(self.api) if w.time}
 
-        def taken(when, platform):
+        # What each account has in this week already: from an earlier preview, or a post that Hank moved here.
+        data, has = self.store.data, {p: had(self.store.data["posts"], account(p, d), start) for p, d in destinations.items()}
+
+        def taken(when, platform, what):
             row = f"{brand}/{when.date().isoformat()}/{platform}"
-            return (row in self.store.data["posts"] or when - self.clock() < LEAD
-                    or (place(destinations[platform]), when) in busy)
+            return (row in data["posts"] or when - self.clock() < LEAD or what in has[platform]
+                    or (account(platform, destinations[platform]), when) in busy)
 
-        # What an earlier preview of this week put on an account that is offered now is not picked again.
-        offered = {(brand, p) for when in slots(brand, start) for p in destinations if not taken(when, p)}
-        used = {row["photo"] for slot, row in self.store.data["posts"].items() if row.get("photo")
-                and tuple(slot.split("/")[::2]) in offered and in_week(slot, start.isoformat())}
         company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
-        pick = media_picker(brand, cfg, company_key, removed=used.union(self.store.data["removed"]))
+        same = {tie.get("sha") for tie in data["ties"].values() if tie["photo"] in data["removed"]}
+        pick = media_picker(brand, cfg, company_key, removed=same.union(data["removed"]))
 
-        def media(source):
-            picked = pick(source)
+        def media(source, feeds):
+            picked = pick(source, lambda photo: sum(
+                has[p].isdisjoint({photo["sha"], photo_ref(photo["source"])}) for p in feeds) / len(feeds))
             if picked is None:
                 return None
-            sha = hashlib.sha256(picked["jpeg"]).hexdigest()
-            folder = self.store.root / "photos"
+            folder, sha = self.store.root / "photos", picked["sha"]
             folder.mkdir(mode=0o700, exist_ok=True)
             (folder / f"{sha}.jpg").write_bytes(picked["jpeg"])
             # The preview shows the photo from the private operations repository, not from Blotato.

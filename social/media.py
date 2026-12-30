@@ -1,5 +1,6 @@
 """Only sanitized, visually cleared pixels leave the Mini."""
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -393,17 +394,26 @@ def recheck_repo(source, repo):
 
 
 def media_picker(brand, config, company_key=None, removed=()):
-    """pick(card source) -> {"jpeg": screened pixels, "source": where they came from} or None.
-    Nothing is uploaded here. removed: photos never to pick, because Hank took them out or this week has them."""
+    """pick(card source) -> {"jpeg": screened pixels, "sha": their digest, "source": where they came from} or None.
+    Nothing is uploaded here. removed: photos and digests never to pick, because Hank took them out."""
     photos, shown = None, {None}  # the same picture can be filed twice, and no account gets it twice in one week
+    spare = []  # cleared and not used yet: a photo of Acacia that one day passed over can go on another
     if brand == "acacia":
         photos = company_photos(company_key, permission_tag=config["brands"]["acacia"]["photoPermissionTag"])
     if brand == "eden":
         # Select from current upstream main, never a stale local ref; a failed fetch raises.
         refresh_repo(config["edenRepo"])
 
-    def pick(source):
+    def cleared(data, origin):
+        if (safe := sanitize(data, brand)) not in shown:
+            shown.add(safe)
+            if (sha := hashlib.sha256(safe).hexdigest()) not in removed:
+                spare.append({"jpeg": safe, "sha": sha, "source": origin})
+                yield spare[-1]
+
+    def options(source):
         if photos is not None:
+            yield from spare[:]
             for url, origin in photos:
                 if photo_ref(origin) in removed:
                     continue
@@ -411,9 +421,7 @@ def media_picker(brand, config, company_key=None, removed=()):
                     data = request("GET", url, raw=True)
                 except RemoteError:
                     continue
-                if (safe := sanitize(data, brand)) not in shown:
-                    shown.add(safe)
-                    return {"jpeg": safe, "source": origin}
+                yield from cleared(data, origin)
         else:
             for i in (2, 3, 4, 1):
                 path = f"public/images/{source}-{i}.webp"
@@ -422,12 +430,17 @@ def media_picker(brand, config, company_key=None, removed=()):
                 data = git_bytes(config["edenRepo"], path, missing_ok=True)
                 if data is None:
                     continue  # an unavailable candidate; repository failures still raise
-                if (safe := sanitize(data, brand)) not in shown:
-                    shown.add(safe)
-                    return {
-                        "jpeg": safe,
-                        "source": {"kind": "repo", "path": path, "blob": blob_sha(data)},
-                    }
-        return None
+                yield from cleared(data, {"kind": "repo", "path": path, "blob": blob_sha(data)})
+
+    def pick(source, fits=lambda photo: 1):
+        """fits(photo): the share of the day's accounts that can get it. The first photo for all of them, or else for most."""
+        best, most = None, 0
+        for photo in options(source):
+            if fits(photo) > most:
+                best, most = photo, fits(photo)
+            if most == 1:
+                spare.remove(best)
+                return best
+        return best and spare.pop(spare.index(best))
 
     return pick

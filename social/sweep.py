@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from .api import RemoteError, pages
-from .planner import BRANDS, CT, LABELS, named, place
+from .planner import BRANDS, CT, LABELS, account, named
 
 DAY = timedelta(days=1)
 OPEN = ("scheduled", "uncertain")
@@ -35,8 +35,8 @@ def waiting(api):
         urls = set(content.get("mediaUrls") or [])
         for extra in content.get("additionalPosts") or []:
             urls |= set(extra.get("mediaUrls") or [])
-        account = draft.get("accountId") or (item.get("account") or {}).get("id")
-        found.append(Waiting(item["id"], target.get("targetType"), place(dict(target, accountId=account)),
+        target["accountId"] = draft.get("accountId") or (item.get("account") or {}).get("id")
+        found.append(Waiting(item["id"], target.get("targetType"), account(target.get("targetType"), target),
                              item.get("scheduledAt"), urls, content.get("text") or ""))
     return found
 
@@ -62,6 +62,16 @@ def matches(row, post):
     """Same account, time and words as a post the Mini made: then it is the Mini's own, also a second one."""
     return bool(row.get("text")) and post.place == row["to"] and same_time(post.time, row["due"]) and (
         post.text.split() == row["text"].split())
+
+
+def monday(stamp):
+    return (day := datetime.fromisoformat(stamp).astimezone(CT).date()) - timedelta(days=day.weekday())
+
+
+def had(posts, to, week):
+    """The words and photos an account gets in the week of this Monday. A post counts where it is now, also if Hank moved it."""
+    return {row.get(part) for row in posts.values() if row.get("to") == to
+            and monday(row.get("time") or row["due"]) == week for part in ("text", "photo", "sha")}
 
 
 def claim(data, calendar):
@@ -108,6 +118,7 @@ def sweep(store, api, now, permitted):
 
     A post is found by its photo's address, which belongs to one post number of ours, so one that Hank moved, reworded or
     copied is found too, on any feed, or as `matches` knows it. One of the last day counts too, so that Hank hears of it.
+    A withdrawn post is open work again whenever one that matches it waits: the first delete can have been refused.
     """
     data, removed = store.data, store.data["removed"]
     posts, ties, check, withdrawn = data["posts"], data["ties"], data["check"], data["withdrawn"]
@@ -117,7 +128,8 @@ def sweep(store, api, now, permitted):
     again = {photo for photo, tie in withdrawn.items() if "waited" not in tie}
     asked = {url for w in calendar for url in w.urls} | {
         row["media"] for row in posts.values() if row.get("media")
-        and (row["photo"] in again or row["status"] in OPEN and not past(row["time"], now - DAY))}
+        and (row["photo"] in again or row["status"] in OPEN and not past(row["time"], now - DAY)
+                                    or row["status"] == "withdrawn" and any(matches(row, w) for w in calendar))}
     verdicts = {media: "held" if tie["photo"] in removed else permitted(tie) for media, tie in ties.items()
                 if media in asked and (tie["photo"] in removed or tie["project"])}
     held = {media: ties[media] for media, verdict in verdicts.items() if verdict == "held"}
@@ -197,7 +209,7 @@ def listed(data, posts, stuck=()):
     Blotato's own entry. It is shown as a brand only if Blotato itself reported that ID under the brand's name."""
     return [
         "  " + " · ".join([
-            clock_time(w.time) if w.time else "no time", BRANDS.get(data["places"].get(w.place)) or f"account {w.place}",
+            clock_time(w.time) if w.time else "no time", BRANDS.get(data["places"].get(w.place)) or f"account {w.place.split()[-1]}",
             LABELS.get(w.platform, str(w.platform)), "photo" if w.urls else "no photo",
             " ".join(w.text.split())[:60] or "no words"]) + " · COULD NOT DELETE" * (w.id in stuck)
         for w in sorted(posts, key=lambda w: w.time or "")

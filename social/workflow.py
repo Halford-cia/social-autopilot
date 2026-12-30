@@ -5,7 +5,8 @@ from datetime import datetime, timedelta
 
 from .api import RemoteError
 from .media import photo_ref
-from .planner import CT, caption, place, verify_copy
+from .planner import CT, account, caption, verify_copy
+from .sweep import had, matches, monday, waiting
 
 # A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
 LEAD = timedelta(minutes=5)
@@ -48,9 +49,10 @@ def upload_key(brand, day):
     return "/".join(map(str, (brand, day["time"][:10], day["photo"]["sha"], source.get("project_id"), source.get("version"))))
 
 
-def origin(source, media):
-    """What the ledger keeps about a post's photo: enough to ask for its permission again."""
-    return dict(media=media, project=source.get("project_id"), photo=photo_ref(source), version=source.get("version"))
+def origin(photo, media):
+    """What the ledger keeps about a post's photo: enough to ask for its permission again, and to know the picture."""
+    source = photo["source"]
+    return dict(media=media, sha=photo["sha"], project=source.get("project_id"), photo=photo_ref(source), version=source.get("version"))
 
 
 def post_body(batch, day, platform, media):
@@ -80,8 +82,8 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
 
     current: destinations Blotato reports now. recheck(source): "ok" | "held" | "retry" for the photo
     and, for Acacia, the customer's permission. photo(sha): the approved JPEG kept on the Mini.
-    gbp_count(date): posts the Google location already has that day. Each post is claimed in the
-    ledger before it is sent, so an unknown outcome is never sent twice.
+    gbp_count(date): posts the Google location already has that day. A post that Hank made himself is found in the
+    calendar and not sent. Each post is claimed in the ledger first, so an unknown outcome is never sent twice.
     """
     verify_copy(batch)
     brand, posts, uploads, settled = batch["brand"], store.data["posts"], store.data["uploads"], True
@@ -131,26 +133,32 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 media = api.upload(photo(day["photo"]["sha"]))
                 uploads[pixels] = media
                 # Never thrown away: a copy of the post can wait in the calendar long after its slot is reopened.
-                store.data["ties"][media] = origin(source, media)
+                store.data["ties"][media] = origin(day["photo"], media)
                 store.save()
             media = uploads[pixels]
-            about = origin(source, media)
+            about = origin(day["photo"], media)
         for key, platform in ready:
             if due - clock() < LEAD:  # the upload or an earlier post took too long
                 settle(key, day, "missed")
                 continue
-            about["to"] = place(batch["destinations"][platform])
+            about["to"] = account(platform, batch["destinations"][platform])
             body = post_body(batch, day, platform, media)
             about["text"] = body["post"]["content"]["text"]  # how its calendar entry is known: account, time and words
-            settle(key, day, "uncertain", **about)
+            if not had(posts, about["to"], monday(day["time"])).isdisjoint({about["text"], about.get("sha", "")}):
+                settle(key, day, "held", reason="another post with its words or photo is on that account in the same week")
+                continue
             try:
+                if there := [w.id for w in waiting(api) if matches(dict(about, due=day["time"]), w)]:
+                    settle(key, day, "scheduled", schedule=there[0], **about)
+                    continue
+                settle(key, day, "uncertain", **about)
                 result = api.post("/posts", body)
             except RemoteError as exc:
                 if exc.status == 429:  # a documented refusal: nothing was created
-                    del posts[key]
+                    posts.pop(key, None)
                     store.save()
                     return False
-                if exc.status in REFUSED:
+                if key in posts and exc.status in REFUSED:
                     settle(key, day, "refused", reason=f"Blotato refused it (HTTP {exc.status})", **about)
                     continue
                 raise

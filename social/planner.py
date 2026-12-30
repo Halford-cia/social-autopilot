@@ -23,6 +23,11 @@ def place(target):
     return target.get("pageId") or target.get("locationId") or target.get("accountId")
 
 
+def account(platform, target):
+    """Where a post goes, for every comparison. Two platforms can use the same number."""
+    return f"{platform} {place(target)}"
+
+
 def named(slot):
     """The brand and post number of a ledger row or slot (brand/date…), as Hank knows it: Acacia Roofing A2."""
     brand, day = slot.split("/")[:2]
@@ -45,10 +50,10 @@ def week_cards(brand, start):
     return cards
 
 
-def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, platform: False):
+def plan(brand, start, media, destinations, *, compose=None, taken=lambda *_: False):
     """Seven days for one brand. `media(card source)` returns {"sha", "link", "source"} for a cleared
-    photo kept on the Mini, or None. Only destinations Blotato verified are listed. `taken` leaves out
-    what an earlier preview already sent and slots that have passed."""
+    photo kept on the Mini, or None. Only destinations Blotato verified are listed. `taken` leaves out what an earlier
+    preview already sent, slots that have passed, and words or a photo that the account has in this week."""
     if start.weekday() != 0 or brand not in CARDS:
         raise ValueError("Expected a brand and a Monday in Central Time")
     cards = week_cards(brand, start)
@@ -58,8 +63,9 @@ def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, 
     days = []
     for i, (card, text, when) in enumerate(zip(cards, texts, slots(brand, start), strict=True)):
         validate_caption(brand, card, text)
-        feeds = [p for p in FEEDS[brand] if p in destinations and card not in cards[:i] and not taken(when, p)]
-        photo = media(CARDS[brand][card][0]) if feeds else None
+        feeds = [p for p in FEEDS[brand] if p in destinations and card not in cards[:i]
+                 and not taken(when, p, caption(brand, {"text": text}, p))]
+        photo = media(CARDS[brand][card][0], feeds) if feeds else None
         days.append(
             dict(
                 id=f"{PREFIX[brand]}{i + 1}",
@@ -67,7 +73,7 @@ def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, 
                 text=text,
                 photo=photo,
                 # Instagram has no text-only post.
-                platforms=[p for p in feeds if photo or p != "instagram"],
+                platforms=[p for p in feeds if (not taken(when, p, photo["sha"]) if photo else p != "instagram")],
                 time=when.isoformat(),
                 repeat=card in cards[:i],
             )
@@ -163,7 +169,7 @@ def render(batches, earlier=()):
                 lines += ["No post: every card would repeat words or a photo of this week.", ""]
             elif left := [LABELS[p] for p in FEEDS[brand] if p in batch["destinations"] and p not in day["platforms"]]:
                 lines += [f"Not offered: {', '.join(left)}. Already handled, its time has passed, another post waits there "
-                          "then, or no photo was cleared for Instagram.", ""]
+                          "then, the account has these words or this photo in that week, or no photo was cleared for Instagram.", ""]
             if not day["platforms"]:
                 continue
             if day["photo"]:

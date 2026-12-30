@@ -314,6 +314,11 @@ class GoogleBusiness(Mini):
         self.approved()
         self.assertEqual(len(self.web.to("googlebusiness")), 7)
 
+    def test_another_platform_with_the_same_number_does_not_count(self):
+        self.full_day(30, platform="facebook")
+        self.approved()
+        self.assertEqual(len(self.web.to("googlebusiness")), 7)
+
     def test_an_unread_count_posts_nothing_there(self):
         self.tick()
         self.comment("/approve " + self.code())

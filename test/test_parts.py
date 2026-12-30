@@ -31,7 +31,7 @@ def names(brand):
 
 
 def week(brand, photo=PHOTO, start=WEEK, **options):
-    return plan(brand, start, lambda _: photo, names(brand), **options)
+    return plan(brand, start, lambda *_: photo, names(brand), **options)
 
 
 class Transport(Case):
