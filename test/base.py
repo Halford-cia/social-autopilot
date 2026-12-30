@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+from social import runtime
 from social.api import Blotato
 from social.cli import DemoWriter, load_example
 from social.planner import CT
@@ -277,7 +278,8 @@ class Mini(Case):
 
     def fresh(self):
         self.data = {}
-        self.save()
+        (self.root / "state.json").unlink(missing_ok=True)
+        runtime.MARK.unlink(missing_ok=True)
 
     def confirm(self):
         """Hank writes the names the profiles show now into config.json."""
@@ -319,6 +321,10 @@ class Mini(Case):
 
     def subjects(self):
         return [m[1] for m in self.mail]
+
+    def checks(self):
+        """The messages after a closing or a withdrawal."""
+        return [m[2] for m in self.mail if m[1] == "Stay Eden + Acacia Roofing · open Blotato's calendar and check both brands"]
 
     def statuses(self, prefix=""):
         return {k: r["status"] for k, r in self.data["posts"].items() if k.startswith(prefix)}

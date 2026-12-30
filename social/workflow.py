@@ -121,7 +121,8 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 continue
             if verdict != "ok":
                 for key, _ in ready:
-                    settle(key, day, "held", reason="the photo or its permission was withdrawn or changed")
+                    settle(key, day, "held", reason="its photo was withdrawn or changed. If the customer withdrew, "
+                           "open Blotato's calendar and check both brands: a post made by hand can carry it too")
                 continue
             # The address is unique, which is how the sweep finds the scheduled posts later, even after
             # Hank edits or moves them in Blotato.

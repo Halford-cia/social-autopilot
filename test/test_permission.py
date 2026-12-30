@@ -37,7 +37,7 @@ class BeforeUpload(Mini):
         self.assertEqual(day["photo"]["source"]["project_id"], "702")
         pixels = self.repo.files[day["photo"]["link"].split("HEAD/")[1]]
         self.assertNotIn(pixels, self.web.uploaded)
-        self.assertIn("withdrawn or changed", self.mail[-1][2])
+        self.assertIn("withdrawn or changed. If the customer withdrew, open Blotato's calendar", self.mail[-1][2])
         self.web.labels["702"] = ["Photo OK"]  # relabeling later does not revive a held post
         self.tick()
         self.assertEqual(len(self.acacia_media()), 18)
@@ -102,8 +102,11 @@ class Sweep(Mini):
         self.assertEqual(len(self.web.schedules), 32)
         self.assertLessEqual(self.eden, set(self.web.schedules))
         self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"withdrawn"})
-        self.assertEqual(self.subjects(), ["Acacia Roofing · posts with a withdrawn photo"])
-        self.assertEqual(self.mail[0][2].count("Deleted: Acacia Roofing A4 · 2026-12-03"), 3)
+        self.assertEqual(len(self.mail), 1)
+        body = self.checks()[0]
+        self.assertTrue(body.startswith("Deleted 3 posts. Now open"))
+        self.assertIn("CompanyCam photo 104 from job 704", body)
+        self.assertEqual(body.count(" · photo · "), 32)  # every post with a photo that is left, of both brands
         self.tick()
         self.assertEqual((len(self.deletes()), len(self.mail)), (3, 1))
 
@@ -112,7 +115,7 @@ class Sweep(Mini):
             before = len(self.web.calls)
             self.tick(SUNDAY + timedelta(days=1, minutes=minutes))
             asked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
-            self.assertEqual(asked, [f"/v2/{path}" for n in range(101, 108)
+            self.assertCountEqual(asked, [f"/v2/{path}" for n in range(101, 108)
                                      for path in (f"projects/{n + 600}/labels", f"photos/{n}", f"photos/{n}/tags")])
 
     def test_posts_hank_moved_edited_or_copied_in_blotato_are_still_found(self):
@@ -136,37 +139,43 @@ class Sweep(Mini):
         self.web.labels.update({"701": [], "702": []})
         self.assertTrue(self.tick(datetime(2026, 12, 1, 0, 5, tzinfo=CT)))
         self.assertEqual(len(self.deletes()), 2)
-        body = self.mail[0][2]
-        self.assertEqual(body.count("ALREADY PUBLISHED, remove it on the platform: Acacia Roofing A1 · 2026-11-30"), 3)
-        self.assertEqual(body.count("Deleted: "), 2)
-        self.assertIn("ALREADY PUBLISHED, remove it on the platform: Acacia Roofing A2 · 2026-12-01 · facebook", body)
-        self.assertEqual(self.data["posts"]["acacia/2026-12-01/facebook"]["status"], "published")
+        body = self.checks()[0]
+        self.assertTrue(body.startswith("Deleted 2 posts."))
+        public = body.split("They may be public")[1].split("Blotato still shows")[0]
+        self.assertEqual((public.count("Acacia Roofing A1 · "), public.count("Acacia Roofing A2 · ")), (3, 1))
+        self.assertIn("Acacia Roofing A2 · Facebook Page · Tue Dec 01, 12:15 PM CT", public)
 
-    def test_posts_hank_already_deleted_are_not_an_alarm(self):
+    def test_posts_hank_already_deleted_may_be_public_for_all_the_mini_knows(self):
         for i in self.of_job("704"):
             self.web.status[self.web.schedules.pop(i)["sid"]] = "in-progress"
         self.web.labels["704"] = []
         self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
         self.assertEqual(self.deletes(), [])
-        self.assertEqual(self.mail[0][2].count("No longer in Blotato's calendar"), 3)
+        self.assertEqual(self.checks()[0].split("They may be public")[1].count("Acacia Roofing A4 · "), 3)
 
-    def test_a_post_blotato_still_holds_but_does_not_list_is_an_alarm(self):
+    def test_a_post_whose_photo_was_swapped_is_on_the_list(self):
         gone = next(iter(self.of_job("704")))
-        self.web.schedules[gone]["draft"]["content"]["mediaUrls"] = ["https://storage.example.invalid/other.jpg"]
+        self.web.schedules[gone]["draft"]["content"].update(mediaUrls=["https://storage.example.invalid/other.jpg"], text="Swapped")
         self.web.labels["704"] = []
-        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
-        self.assertIn("NOT FOUND, check Blotato's calendar", self.mail[0][2])
+        self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
         self.assertIn(gone, self.web.schedules)
+        self.assertIn(" · photo · Swapped", self.checks()[0])
 
-    def test_a_copy_that_cannot_be_deleted_is_an_alarm(self):
+    def test_a_copy_that_cannot_be_deleted_is_on_the_list_and_is_tried_again(self):
         source = next(iter(self.of_job("704")))
         copy = json.loads(json.dumps(self.web.schedules[source]))
         copy["draft"]["target"]["targetType"] = "threads"
         self.web.schedules["copy"] = copy
         self.web.fail["DELETE", "/v2/schedules/copy"] = 500
         self.web.labels["704"] = []
-        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
-        self.assertRegex(self.mail[0][2], "NOT DELETED, .*2026-12-03 · threads · .*a copy set for")
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertTrue(self.checks()[0].startswith("Deleted 3 posts."))
+        self.assertRegex(self.checks()[0], "Thu Dec 03, .* · threads · photo · ")
+        self.tick()
+        self.assertEqual(len(self.mail), 1)
+        self.web.fail.clear()
+        self.tick()
+        self.assertTrue(self.checks()[1].startswith("Deleted 1 post. Now"))
 
     def test_no_answer_from_companycam_deletes_nothing_and_tries_again(self):
         self.web.fail["GET", "/v2/projects/704"] = 503
@@ -181,16 +190,17 @@ class Sweep(Mini):
     def test_a_delete_that_fails_tells_hank_and_is_repeated(self):
         self.web.labels["704"] = []
         self.web.fail["DELETE", "/v2/schedules"] = 500
-        self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
-        self.assertIn("NOT DELETED, delete it in Blotato's calendar now", self.mail[0][2])
+        self.tick(SUNDAY + timedelta(days=1))
+        self.assertTrue(self.checks()[0].startswith("Deleted 0 posts."))
+        self.assertEqual(self.checks()[0].count("Thu Dec 03, 12:15 PM CT · Acacia Roofing · "), 3)
+        self.assertNotIn("They may be public", self.checks()[0])
         self.assertEqual(set(self.statuses("acacia/2026-12-03").values()), {"scheduled"})
-        count = len(self.mail)
         self.tick()
-        self.assertEqual(len(self.mail), count)
+        self.assertEqual(len(self.mail), 1)
         self.web.fail.clear()
         self.assertTrue(self.tick())
         self.assertEqual(len(self.web.schedules), 32)
-        self.assertIn("Deleted: Acacia Roofing A4 · 2026-12-03", self.mail[-1][2])
+        self.assertTrue(self.checks()[1].startswith("Deleted 3 posts."))
 
     def test_a_deleted_job_counts_as_withdrawn(self):
         del self.web.labels["706"]
@@ -227,8 +237,8 @@ class Sweep(Mini):
         self.assertEqual(set(self.web.schedules), self.eden)
         self.assertEqual(set(self.statuses("eden").values()), {"scheduled"})
         looked = [c[2] for c in self.web.calls[before:] if c[1] == "api.companycam.com"]
-        self.assertEqual(looked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
-        self.assertNotIn("eden", self.mail[0][2].lower())
+        self.assertCountEqual(looked, [f"/v2/projects/{n}/labels" for n in range(701, 708)])
+        self.assertTrue(self.checks()[0].startswith("Deleted 21 posts."))
 
 
     # Permission is asked for the photo, wherever it is filed now, and not for the job it was approved under.
@@ -247,8 +257,7 @@ class Sweep(Mini):
                 self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
                 self.assertFalse(doomed & set(self.web.schedules))
                 self.assertEqual(len(self.web.schedules), 32 if labels else 29)
-                self.assertIn("moved to another job", self.mail[0][2])
-                self.assertEqual(self.mail[0][2].count("Deleted: Acacia Roofing A2 · 2026-12-01"), 3)
+                self.assertIn("CompanyCam photo 102 from job 702", self.checks()[0])
 
     def test_a_photo_changed_or_not_found_since_the_approval_comes_down(self):
         self.web.photos["101"].update(hash="new")
@@ -264,8 +273,8 @@ class Sweep(Mini):
         self.web.labels["704"] = []
         self.assertFalse(self.tick(SUNDAY + timedelta(days=1)))
         self.assertEqual(len(self.web.schedules), 32)  # job 704 only
-        body = next(m[2] for m in self.mail if "not finished" in m[1])
-        self.assertIn("NOT CHECKED: Acacia Roofing A3 · 2026-12-02 · CompanyCam photo 103 from job 703", body)
+        body = next(m[2] for m in self.mail if "could not be checked" in m[1])
+        self.assertIn("CompanyCam photo 103 from job 703", body)
         self.assertNotIn("photo 104", body)
         count = len(self.mail)
         self.tick()

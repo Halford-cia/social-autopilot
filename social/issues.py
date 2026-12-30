@@ -62,9 +62,6 @@ class Issues:
     def close(self, number):
         self.api(f"{self.base}/issues/{number}", {"state": "closed"}, method="PATCH")
 
-    def reopen(self, number):
-        self.api(f"{self.base}/issues/{number}", {"state": "open"}, method="PATCH")
-
     def link(self, number):
         return f"{self.web}/issues/{number}"
 

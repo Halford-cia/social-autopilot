@@ -95,10 +95,8 @@ class BeforeApproval(Mini):
         self.tick()
         self.tick()
         self.assert_nothing_in_blotato()
-        told = [m for m in self.mail if "is cancelled" in m[1]]
-        self.assertEqual([m[1].split(" · ")[0] for m in told], ["Stay Eden", "Acacia Roofing"])
-        for mail in told:
-            self.assertIn("Nothing was waiting in Blotato.", mail[2])
+        self.assertEqual(len(self.checks()), 1)
+        self.assertTrue(self.checks()[0].startswith("Deleted 0 posts. Now open Blotato's calendar and check both brands"))
         self.assertEqual(self.repo.closed, {1})
 
     def test_an_edited_preview_cannot_be_approved_and_says_so(self):
@@ -161,7 +159,7 @@ class Approval(Mini):
         self.assertEqual(len(self.mail), 4)
         for mail in self.mail:
             self.assertIn("your comment changed nothing", mail[1])
-            self.assertIn("both brands, close its issue. The posts still waiting are then deleted: https://github.example.invalid/owner/ops/issues/1", mail[2])
+            self.assertIn("both brands, close its issue. The Mini then deletes the posts it made for it: https://github.example.invalid/owner/ops/issues/1", mail[2])
 
     def test_deleting_the_used_line_is_answered_also_after_a_refused_one(self):
         self.tick()
@@ -369,8 +367,7 @@ class Drafting(Mini):
         self.mail.clear()
         self.tick()
         self.assertEqual(self.web.schedules, {})
-        self.assertEqual([m[2].count("Deleted: ") for m in self.mail], [14, 0])
-        self.assertIn("Nothing was waiting", self.mail[1][2])
+        self.assertEqual([m[:18] for m in self.checks()], ["Deleted 14 posts. "])
 
     def test_after_a_closing_the_late_brand_is_not_offered_either(self):
         self.late_acacia()
@@ -461,5 +458,6 @@ class Email(Mini):
     def test_ledger_holds_no_photo_or_address(self):
         self.approved()
         # Only Hank's own mailbox, so that a broken config.json can still be reported.
-        self.assertEqual(self.data.pop("settings"), {"label": "Photo OK", "mailbox": "operator@example.invalid"})
+        settings = self.data.pop("settings")
+        self.assertEqual((settings["label"], settings["mailbox"]), ("Photo OK", "operator@example.invalid"))
         self.assertNotIn("operator@example.invalid", json.dumps(self.data))

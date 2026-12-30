@@ -9,11 +9,10 @@ from urllib.parse import quote
 from .api import Blotato, MissingKey, RemoteError, secret
 from .claude import Claude
 from .issues import Issues
-from .mail import flush
 from .media import job_photos
 from .planner import BRANDS, CT, FEEDS, LABELS, place, plan, render
-from .runtime import Cycle, State, check_destinations, read_settings, request_preview
-from .sweep import Unclear, describe, doubt, find_photos, listed, look, remove, settle, strangers, unprovable, waiting
+from .runtime import Cycle, State, check_destinations, read_settings, request_preview, start_clean
+from .sweep import CLI, LOOK, Unclear, find_photos, listed, message, name, remove, told, waiting
 from .writing import write_week
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,97 +101,53 @@ def check_accounts(cfg, api):
     return 0 if complete else 1
 
 
-def compare_calendar(api):
-    """Hank decides about the waiting posts the ledger cannot place."""
-    ledger = DATA / "ledger"
-    with State(ledger) as store:
-        calendar = look(store, api, now())
-        found = strangers(store.data, calendar)
-        text, unnamed = doubt(store.data, calendar, now()), unprovable(store.data, found, now())
-    if not found:
-        print("COMPARED: the Mini knows every post that waits in Blotato.")
-        return 0
-    print(text)
-    if unnamed:
-        print("The Mini cannot tell which customer's photo the posts marked PHOTO UNKNOWN carry, so it could never withdraw "
-              "them, and they cannot be kept. Delete them in Blotato's calendar, then run this again.")
-        return 1
-    print("A post that fills an approved slot is not made again. If another one is a post of the week that you reworded, "
-          "delete it in Blotato's calendar first. The Mini makes the approved one again, and you can reword that. "
-          "Otherwise the Mini posts it a second time.")
-    # The ledger is free while the question waits.
-    if input("Did you make, copy or move ALL of these by hand, and do you want to keep them? Type yes: ").strip().lower() != "yes":
-        print("NOT CONFIRMED: nothing was changed. Delete these posts in Blotato's calendar, then run this again.")
-        return 1
-    with State(ledger) as store:
-        if strangers(store.data, waiting(api)) != found:
-            print("NOT CONFIRMED: the calendar changed in the meantime. Run this again.")
-            return 1
-        settle(store, api, now(), found)
-    print("COMPARED: these posts stay, and the Mini goes on at its next cycle. Closing a week's issue does not delete them.")
-    return 0
+def yes(question):
+    return input(question + " Type yes: ").strip().lower() == "yes"
 
 
-def remove_photo(what, post):
-    """Show what goes, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
-    ledger, filed, unsure = DATA / "ledger", set(), ""
+def show(store, api):
+    """Print the same message the timer emails, from the calendar as it is now."""
+    text = message(store, api)
+    print(text or LOOK + ".")
+    if text:
+        told(store, now())
+    return 0 if text else 1
+
+
+def remove_photo(what, post, api):
+    """Name the photos, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
+    ledger, filed, unsure = DATA / "ledger", set(), False
     if post is None and what.isascii() and what.isdecimal():
         try:
             filed = job_photos(secret("COMPANYCAM_API_KEY"), what)
         except Exception:  # noqa: BLE001 - a job is also removed while CompanyCam is down
-            unsure = (f"CompanyCam did not say which photos are in job {what} now. If one was moved there after its "
-                      "approval, take it out with its preview's code and post number, or run this again later.")
-            print(unsure)
+            unsure = True
+            print(f"NOT CHECKED: CompanyCam did not say which photos are in job {what} now. If one was moved there after its "
+                  "approval, take it out with its preview's code and post number, or run this again later.")
     with State(ledger) as store:
         try:
             photos = find_photos(store.data, what, post, filed)
         except Unclear as exc:
-            print(f"NOT DONE: nothing was changed. {exc}")
+            print(f"NOT DONE: nothing was changed. {exc}\nIf a customer withdrew: {LOOK[0].lower() + LOOK[1:]}.")
             return 1
-        print("\n".join(describe(store.data, photos, now())))
+    print("\n".join(name(*photo) for photo in photos.items()))
     # The ledger is free while the question waits, so a forgotten window never stops the permission check.
-    if input("Delete every waiting post with this photo, copies too, and never use it again? Type yes: ").strip().lower() != "yes":
+    if not yes("Delete the waiting posts with this photo, copies too, and never use it again?"):
         print("NOT DONE: nothing was changed.")
         return 1
     with State(ledger) as store:
         try:
-            api = Blotato(lambda: secret("BLOTATO_API_KEY"))
-            lines, finished = remove(store, api, now(), photos)
-            calendar = look(store, api, now())
-            text = doubt(store.data, calendar, now())
-            kept = [w for w in calendar if w.id in store.data["kept"] and w.urls - store.data["ties"].keys()]
-            kept = listed(store.data, kept, now())
-        except MissingKey as exc:
-            print(f"NOT CONFIRMED: {exc}. Until it is, delete the posts in Blotato's calendar by hand.")
+            remove(store, api, now(), photos)
+        except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on, and the message below says to look
+            print(LOOK + ".")
             return 1
-        except Exception:  # noqa: BLE001 - whatever failed, nothing is confirmed
-            print("NOT CONFIRMED: Blotato did not give a usable answer. Run this again, or delete the posts in its "
-                  "calendar by hand.")
-            return 1
-    print("\n".join(lines or ["The Mini knows of no post with this photo that waits in Blotato."]))
-    if text:
-        print("The photo is never used again, but a post below may carry it.\n" + text)
-        return 1
-    if kept:
-        print("\n".join(["NOT CONFIRMED: you kept these posts yourself, and the Mini cannot tell which photo they carry. "
-                         "Look at them in Blotato's calendar, and delete those with this photo:", *kept]))
-        return 1
-    if not finished:
-        print("NOT CONFIRMED: do what the lines above say in Blotato's calendar, or run this again.")
-        return 1
-    if unsure:
-        print(f"NOT CONFIRMED: the posts above are done, but there may be more. {unsure}")
-        return 1
-    print("CONFIRMED: no post with this photo is left in Blotato's calendar, and the photo is never used again.")
-    if any("PUBLISHED" in line for line in lines):
-        print("STILL TO DO: the posts marked PUBLISHED are, or may be, public. Remove them on the platform yourself.")
-    return 0
+        return show(store, api) or int(unsure)
 
 
-def new_preview(week, api):
+def new_preview(week):
     with State(DATA / "ledger") as store:
-        if text := doubt(store.data, look(store, api, now()), now()):
-            print(f"NOT DONE: no new preview was asked for.\n{text}")
+        if store.data["restored"]:
+            print(f"NOT DONE: the Mini's records are from a backup. Start a clean week first:\n{CLI} start-clean")
             return 1
         week = request_preview(store, now().date(), week and week.isoformat())
     print(f"The preview for the week of {week} is replaced. The new one comes by email after the next cycle. If "
@@ -201,28 +156,35 @@ def new_preview(week, api):
     return 0 if week else 1
 
 
+def clean_week(api):
+    try:
+        with State(DATA / "ledger") as store:
+            lines = listed(store.data, waiting(api))
+    except (RemoteError, MissingKey):
+        lines = []
+    print("\n".join([f"{LOOK}: https://my.blotato.com", *lines]))
+    print("Every post there still goes out. The Mini may not know it, so it may not be able to delete it later: delete now "
+          "what must not go out. If you took out photos since the backup, run `remove` for them again after this.")
+    if not yes("Start clean? Earlier previews can then approve nothing more, and their weeks are never offered again."):
+        print("NOT DONE: nothing was changed.")
+        return 1
+    with State(DATA / "ledger") as store:
+        start = date.fromisoformat(start_clean(store, now().date()))
+    print(f"The next preview is made on {start:%A, %B %d}, for the week after it. Nothing is scheduled before you approve it.")
+    return 0
+
+
 def check_permissions(cycle, store):
-    lines, finished = [], False
     if cycle.problem:
-        cycle.broken_settings()
         print(f"config.json needs attention: {cycle.problem}.\n{cycle.check_goes_on()}.")
     try:
-        lines, finished = cycle.permissions(manual=True)
+        unchecked = cycle.permissions()
     except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
-        finished = False
-        print(f"The check stopped ({type(exc).__name__}).")
-    print("\n".join(lines or ["No post was deleted."]))
-    if text := cycle.doubt():
-        print(text)
-    print("NOT FINISHED: the posts the Mini knows were checked, and the ones above were not." if finished and text else
-          "Finished: every job behind a waiting Acacia photo of the Mini was checked." if finished else
-          "NOT FINISHED: some posts could not be checked or removed. This command does not repeat by itself: run it "
-          "again, or delete the posts in Blotato's calendar by hand.")
-    try:
-        flush(store, cycle.mailbox)
-    except Exception:  # noqa: BLE001 - the ledger keeps the email
-        print("The email could not be sent. It waits for the next cycle.")
-    return 0 if finished and not text else 1
+        print(f"The check stopped ({type(exc).__name__}). {LOOK}.")
+        return 1
+    if unchecked:
+        print("NOT CHECKED, because CompanyCam gave no usable answer:\n" + "\n".join(unchecked))
+    return show(store, cycle.api) or int(bool(unchecked))
 
 
 def main():
@@ -245,12 +207,12 @@ def arguments():
     demo_cmd.add_argument("--week", type=date.fromisoformat, default=date(2026, 11, 30))
     for name, text in [
         ("tick", "run one cycle"),
-        ("sweep", "check every waiting photo's permission now"),
+        ("sweep", "check the permission of the Mini's waiting photos now"),
         ("check-accounts", "check the account IDs and names in config.json"),
     ]:
         subs.add_parser(name, help=text).add_argument("--config", type=Path, default=CONFIG)
     subs.add_parser("accounts", help="read connected destination IDs for setup")
-    subs.add_parser("compare", help="list the waiting posts the Mini cannot place, and keep your own")
+    subs.add_parser("start-clean", help="after a restored backup: start again with a clean week")
     out = subs.add_parser("remove", help="delete a photo's posts from Blotato's calendar now")
     out.add_argument("what", help="a CompanyCam job number, or the code of a preview")
     out.add_argument("post", nargs="?", help="with a code: the post number in that preview (A4, E2)")
@@ -267,14 +229,12 @@ def run(args):
         accounts()
         return 0
     if args.command == "remove":
-        return remove_photo(args.what, args.post)
+        return remove_photo(args.what, args.post, Blotato(lambda: secret("BLOTATO_API_KEY")))
+    if args.command == "new-preview":
+        return new_preview(args.week)
     api = Blotato(lambda: secret("BLOTATO_API_KEY"))
-    if args.command in ("compare", "new-preview"):
-        try:
-            return compare_calendar(api) if args.command == "compare" else new_preview(args.week, api)
-        except (RemoteError, MissingKey) as exc:
-            print(f"NOT DONE: Blotato's calendar could not be read ({exc}). Run this again.")
-            return 1
+    if args.command == "start-clean":
+        return clean_week(api)
     cfg, problem = read_settings(args.config)
     if args.command == "check-accounts":
         if problem:

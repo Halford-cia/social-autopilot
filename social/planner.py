@@ -129,9 +129,9 @@ def render(batches, earlier=()):
         "nothing. To change the words or time of one post, or to delete it, use Blotato's calendar.",
         "",
         "**To stop the week, close this issue.** At the Mini's next check, nothing more of this week is scheduled, and "
-        "every post of it that still waits in Blotato is deleted: both brands, also from an earlier preview. One email "
-        "for each brand confirms it. If none comes within 30 minutes, delete the posts in Blotato's calendar yourself. If "
-        "it says NOT CONFIRMED, delete the posts it lists there. "
+        "the Mini deletes the posts it made for it: both brands, also from an earlier preview. One email then lists every "
+        "post that Blotato still shows. In any case, open Blotato's calendar and check both brands yourself: the Mini "
+        "can miss a post. If no email comes within 30 minutes, delete the posts there. "
         "Leave the issue open as long as the posts should go out. Editing its text stops nothing, but an edited preview "
         "cannot be approved any more. For another version, ask for a new preview.",
         "",
