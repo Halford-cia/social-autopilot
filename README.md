@@ -41,7 +41,7 @@ After you close a week, or when a photo is withdrawn, it deletes the posts it ca
 - For a withdrawn photo the message comes again once a day, until every photo post that waited at the time of the withdrawal is gone, or the job has its label back and the photo is unchanged. A photo you took out with `remove` is never used again.
 - An email that Mail could not send is checked again before it goes out later. If it is no longer true, it is dropped. After an update of this tool, waiting emails of the older version are dropped and named, and a fresh list comes instead.
 
-Posts you make by hand in Blotato do not pause the Mini, and it leaves them alone unless they carry the address of a withdrawn photo. **If any post, also one you moved, already waits on an account at exactly one of the times of a new week when it is drafted, only that one account and time is left out.** The preview says **Not offered** there. The rest of the week is offered as usual.
+Posts you make by hand in Blotato do not pause the Mini. It leaves them alone, with two exceptions: a post that carries the address of a withdrawn photo, and **a post with the same account, time and words as one of its own. That one counts as the Mini's**, and is deleted with it when you close the week or a photo is withdrawn. **If any post, also one you moved, already waits on an account at exactly one of the times of a new week when it is drafted, only that one account and time is left out.** The preview says **Not offered** there. The rest of the week is offered as usual.
 
 ## Approve a week
 
@@ -83,7 +83,8 @@ These are the only two forms. The Mini reads the issue every 15 minutes. It then
 Then [ask for a new preview](#get-a-new-preview) if you want another version of the week. Until you do, that week gets no other preview.
 
 - If a post goes out in less than 15 minutes, or the Mini is paused or off, delete it in Blotato's calendar yourself.
-- The Mini knows each of its posts by Blotato's own ID, and deletes by that ID only. If the ID changed or was never seen, it deletes nothing, the slot stays taken, and the post is on the list. So is every copy.
+- The Mini knows each of its posts by Blotato's own ID, wherever you moved it, or by its account, time and words. If two posts match one of its own, it deletes both. A copy at another time or with other words is on the list and not deleted.
+- A post it does not find keeps its slot. The Mini looks for it again in every cycle until its time has passed, deletes it if it turns up, and sends another message.
 - A new preview waits until Blotato has accepted every delete.
 - Posts that are already public stay. Take them down on the platform.
 
@@ -129,7 +130,7 @@ This is checked three times:
 | At the start of every cycle, for every Acacia photo post still in Blotato's calendar | The posts are deleted and Hank gets an email |
 
 - Cycles start every 15 minutes. One that is drafting photos can take much longer, and the next check waits for it. Commands answer **NOT DONE** meanwhile: if a post cannot wait, delete it in Blotato's calendar.
-- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. This also holds after a new preview replaced the post. If Hank swaps the photo in Blotato, the Mini can no longer tie that post to the job.
+- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. This also holds after a new preview replaced the post. If Hank swaps the photo in Blotato and also changes the post's time or words, the Mini can no longer tie that post to the job.
 - If a label goes within a day after a post's time, the message names that post as one that may be public. `remove` names them at any later time.
 - The calendar is read every 15 minutes. A copy that is made and published between two checks, or moved forward and published between them, is not noticed.
 - If CompanyCam does not answer, nothing is deleted on a guess. The next cycle asks again, and an email names each photo to check.
@@ -328,6 +329,8 @@ If macOS or a cleaning program empties `~/Library/Caches`, the Mini takes the le
 ## How it behaves
 
 **Captions.** Claude Sonnet 5.5 arranges reviewed facts, and each caption must match the reviewed wording exactly. Prices, review counts and testimonials are not used. Acacia captions also pass the banned-claim scanner in the Acacia repository. If an update of this tool changes a caption after the preview was made, the preview can no longer be approved and Hank gets an email. Posts already in Blotato stay, and closing the issue still stops them.
+
+**No repeats.** Within one week an account never gets the same photo or the same words twice. If a day's own Stay Eden card would show a property again, the day gets the card of a property that is not in that week. If no card is left, the day stays empty and the preview says **No post**. If Acacia has too few different photos, the later days are text only, without Instagram.
 
 **Photos.** Files with location or descriptive metadata are refused. A local vision model screens for faces, house numbers, signs, readable text, plates and identifiable homes, then Apple's face and person detectors check the final JPEG. Any doubt rules the photo out. Screening can miss things, so look at the photos. A day without a cleared photo has no Instagram post, and the other feeds get the text alone.
 

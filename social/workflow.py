@@ -141,7 +141,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 continue
             about["to"] = place(batch["destinations"][platform])
             body = post_body(batch, day, platform, media)
-            store.data["made"]["posts"][key] = body["post"]["content"]["text"]  # its calendar ID is looked up next
+            about["text"] = body["post"]["content"]["text"]  # how its calendar entry is known: account, time and words
             settle(key, day, "uncertain", **about)
             try:
                 result = api.post("/posts", body)

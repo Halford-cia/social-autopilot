@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from social import runtime
 from social.api import Blotato
@@ -94,15 +94,18 @@ class Web:
         self.schedules, self.status, self.sent, self.uploaded = {}, {}, [], []
         self.listed = []  # extra rows for GET /posts
         self.comments, self.messages = [], []
-        self.labels = {str(n): ["Photo OK"] for n in range(701, 708)}
-        self.photos = {
-            str(n): dict(
-                id=n, project_id=n + 600, updated_at=10, hash="abc", internal=False,
-                uris=[dict(type="original", uri=f"https://cdn.companycam.com/{n}.jpg")],
-            )
-            for n in range(101, 108)
-        }
-        self.photo_tags = {n: ["after", "drone"] for n in self.photos}
+        self.labels, self.photos, self.photo_tags = {}, {}, {}
+        for n in reversed(range(101, 108)):
+            self.new_photo(n)
+
+    def new_photo(self, n):
+        """CompanyCam lists the newest photo first."""
+        self.labels[str(n + 600)] = ["Photo OK"]
+        self.photo_tags[str(n)] = ["after", "drone"]
+        self.photos = {str(n): dict(
+            id=n, project_id=n + 600, updated_at=10, hash="abc", internal=False,
+            uris=[dict(type="original", uri=f"https://cdn.companycam.com/{n}.jpg")],
+        )} | self.photos
 
     def open(self, request, timeout):
         url = urlsplit(request.full_url)
@@ -119,7 +122,7 @@ class Web:
             "backend.blotato.com": self.blotato,
             "storage.example.invalid": self.storage,
             "api.companycam.com": self.companycam,
-            "cdn.companycam.com": lambda *_: b"original",
+            "cdn.companycam.com": lambda method, path, *_: b"original " + path.encode(),
         }.get(url.hostname)
         if handler is None:
             self.test.fail("Unexpected host " + str(url.hostname))
@@ -166,7 +169,7 @@ class Web:
             page = {"items": rows[start:start + 4], "count": str(len(rows))}
             return page | ({"cursor": str(start + 4)} if start + 4 < len(rows) else {})
         if method == "DELETE" and path.startswith("/schedules/"):
-            gone = self.schedules.pop(path.split("/")[2], None)
+            gone = self.schedules.pop(unquote(path.split("/")[2]), None)
             if gone is None:
                 return None
             self.status[gone["sid"]] = "in-progress"  # documented answer for an ID it cannot match
@@ -277,7 +280,7 @@ class Mini(Case):
         for name, value in {
             "social.runtime.secret": lambda name: "fixture",
             "social.media.sanitize": self.screen,
-            "social.media.git_bytes": lambda *_, **__: self.eden_file,
+            "social.media.git_bytes": lambda repo, path, **__: self.eden_file and self.eden_file + path.encode(),
             "social.media.refresh_repo": lambda _: None,
             "social.runtime.refresh_repo": lambda _: None,
             "social.mail.send_email": lambda *note: self.mail.append(note),

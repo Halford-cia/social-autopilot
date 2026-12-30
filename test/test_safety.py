@@ -342,6 +342,7 @@ class RightPhoto(CommandLine):
             self.comment("/approve " + self.code())
             self.tick()
             self.hold(held)
+            self.web.new_photo(108)
         self.now = datetime(2026, 11, 30, 10, tzinfo=CT)
         self.cli("new-preview")
         self.tick()
@@ -620,6 +621,7 @@ class PartlySent(CommandLine):
         with patch.object(Blotato, "post", post):
             self.tick()
         self.assertEqual(len(self.web.sent), 0)
+        self.web.new_photo(108)  # A1's photo may be public on Instagram, so the rest of the week needs another one
         self.cli("new-preview")
         self.tick()
         body = self.repo.bodies[2]

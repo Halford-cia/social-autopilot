@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -17,7 +17,7 @@ from social.claude import SONNET
 from social.editorial import CARDS, PATTERNS, material, validate_caption
 from social.issues import Issues
 from social.mail import send_email
-from social.planner import caption, identity, plan, render, verify_copy
+from social.planner import caption, identity, plan, render, verify_copy, week_cards
 from social.runtime import EXAMPLE, State, check_destinations, validate_config
 from social.sources import blob_sha, check, validate_sources
 from social.writing import write_week
@@ -247,6 +247,23 @@ class Captions(Case):
                 verify_copy(batch)
         with self.assertRaises(ValueError):
             week("eden", start=date(2026, 12, 1))
+
+    def test_no_week_says_anything_twice(self):
+        for brand, cards in CARDS.items():
+            changed = 0
+            for n in range(len(cards)):
+                chosen = week_cards(brand, WEEK + timedelta(days=7 * n))
+                self.assertEqual(len({material(brand, card)["fact"] for card in chosen}), 7)
+                changed += chosen != [(7 * n + day) % len(cards) for day in range(7)]
+            self.assertEqual(changed, 4 if brand == "eden" else 0)
+
+    def test_a_day_with_no_card_left_stays_empty_and_the_preview_says_so(self):
+        few = [card for card in CARDS["eden"] if card[0] in ("serenity", "tavern", "walnut")]
+        with patch.dict(CARDS, eden=few):
+            batch = week("eden")
+            self.assertEqual([len(d["platforms"]) for d in batch["days"]], [2, 2, 2, 0, 0, 0, 0])
+            text = render([batch, week("acacia")])
+        self.assertEqual(text.count("No post: every card would repeat words or a photo of this week."), 4)
 
     def test_no_photo_no_instagram_and_daylight_saving(self):
         batch = week("acacia", None, date(2027, 3, 8))

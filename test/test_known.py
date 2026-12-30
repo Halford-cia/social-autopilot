@@ -1,4 +1,4 @@
-"""Closing the issue takes the week down, and a post is known by Blotato's own ID only."""
+"""Closing the issue takes the week down. A post is known by Blotato's own ID, or by its account, time and words."""
 
 import json
 from datetime import datetime, timedelta
@@ -220,6 +220,7 @@ class OneIssue(Known):
         self.approved()
         self.web.names["acacia"]["facebook"] = page
         self.replaced(2)
+        self.assertTrue(all(s["draft"]["content"]["mediaUrls"] for s in self.web.schedules.values()))  # new to that Page
         self.closing_stops_all(2, 35)
 
     def test_the_issue_stays_when_there_is_nothing_new_to_approve(self):
@@ -436,10 +437,9 @@ class MovedText(Known):
     def test_every_post_gets_its_own_id_when_it_is_made(self):
         for key, row in self.data["posts"].items():
             self.assertEqual(row["schedule"], self.one(key))
-        self.assertEqual(self.data["made"]["posts"], {})
 
     def test_moved_posts_come_down_and_hanks_own_stay(self):
-        """Tuesday and Wednesday changed places, Thursday is gone, and announcements of his own took its place."""
+        """Tuesday and Wednesday changed places, and Thursday has another ID. An announcement of his own waits at that time."""
         tuesday, wednesday = self.one(A2), self.one("acacia/2026-12-02/facebook")
         self.move(tuesday, "2026-12-02T16:00:00Z")
         self.move(wednesday, "2026-12-01T18:15:00Z")
@@ -449,12 +449,13 @@ class MovedText(Known):
         own["draft"]["content"]["text"] = "New announcement"
         self.web.schedules |= {"same words": dict(gone, sid="x"), "other words": dict(own, sid="y")}
         told = self.close(MONDAY + timedelta(hours=1))
-        self.assertEqual((set(self.web.schedules), self.deleted(told)), ({"same words", "other words"}, [27]))
-        self.assertEqual(told[0].count("  Thu Dec 03, 12:15 PM CT · Acacia Roofing · Facebook Page · no photo · "), 2)
+        self.assertEqual((set(self.web.schedules), self.deleted(told)), ({"other words"}, [28]))
+        self.assertEqual(told[0].count("  Thu Dec 03, 12:15 PM CT · Acacia Roofing · Facebook Page · no photo · "), 1)
         self.assertIn("New announcement", told[0])
-        self.cli("new-preview")  # the slot that is not sure is not offered again
+        self.cli("new-preview")  # his own post takes that one slot, and nothing else
         self.tick()
-        self.assertRegex(self.repo.bodies[2], "A4 · .* · Facebook Page · already handed to Blotato")
+        self.assertEqual(self.repo.bodies[2].split("### A4 ")[1].split("### ")[0].count("Not offered: Instagram, Facebook Page."), 1)
+        self.assertNotIn("already handed to Blotato", self.repo.bodies[2])
 
 
 class IdNotSeen(Known):
@@ -485,8 +486,8 @@ class IdNotSeen(Known):
         self.assertEqual({k: r["schedule"] for k, r in self.data["posts"].items()},
                          {k: self.one(k) for k in self.data["posts"]})
 
-    def test_a_post_that_was_copied_or_moved_meanwhile_is_not_guessed(self):
-        """Hank moved the post, and a copy may stand at the time the Mini sent. Neither is surely the one."""
+    def test_a_post_moved_meanwhile_is_left_to_hank_and_one_at_the_time_sent_is_ours(self):
+        """Hank moved the post before its ID was read, and a copy may stand at the time the Mini sent."""
         for copied in (True, False):
             with self.subTest(copied=copied):
                 if not copied:
@@ -499,12 +500,12 @@ class IdNotSeen(Known):
                 self.move(own, "2026-12-05T22:00:00Z")
                 self.tick()
                 told = self.close()
-                self.assertEqual(set(self.web.schedules), {own, "copy"} if copied else {own})
-                self.assertEqual((self.deleted(told), told[0].count(" CT · ")), ([27], 1 + copied))
+                self.assertEqual(set(self.web.schedules), {own})
+                self.assertEqual((self.deleted(told), told[0].count(" CT · ")), ([27 + copied], 1))
 
 
 class LostReply(Known):
-    def test_it_is_known_if_it_arrived_and_not_if_hank_made_it_by_hand(self):
+    def test_it_is_known_if_it_arrived_and_if_hank_made_it_by_hand(self):
         self.web.labels = {}
         self.tick()
         self.comment("/approve " + self.code())
@@ -532,12 +533,13 @@ class LostReply(Known):
                          unknown[key].get("media"))["post"]
         self.web.schedules["by hand"] = dict(draft=body, scheduledAt=day["time"], sid="by hand")
         self.tick()
+        self.assertEqual(self.data["posts"][key]["schedule"], "by hand")
         self.close()
-        self.assertEqual(set(self.web.schedules), {"by hand"})
+        self.assertEqual(self.web.schedules, {})
 
 
 class SameByHand(Known):
-    def test_a_post_that_waited_before_the_mini_sent_is_never_taken_for_its_own(self):
+    def test_two_that_match_only_each_other_are_both_deleted(self):
         self.web.labels = {}
         self.tick()
         batch = self.data["drafts"]["acacia/2026-11-30"]["batch"]
@@ -547,9 +549,104 @@ class SameByHand(Known):
         self.comment("/approve " + self.code())
         self.tick()
         self.assertEqual(len(self.web.sent), 28)
-        self.assertNotIn("by hand", {r.get("schedule") for r in self.data["posts"].values()})
-        self.assertEqual(self.deleted(self.close()), [28])
-        self.assertEqual(set(self.web.schedules), {"by hand"})
+        self.assertEqual((self.deleted(self.close()), self.web.schedules), ([29], {}))
+
+    def test_so_are_two_of_a_withdrawn_photo_also_with_another_address(self):
+        self.approved()
+        twin = json.loads(json.dumps(self.web.schedules[self.one(A2)]))
+        twin["draft"]["content"]["mediaUrls"] = ["https://storage.example.invalid/second.jpg"]
+        near = dict(twin, scheduledAt="2026-12-01T19:15:00Z")
+        self.web.schedules |= {"twin": dict(twin, sid="twin"), "another time": dict(near, sid="near")}
+        self.web.labels["702"] = []
+        self.assertEqual(self.deleted(self.told(MONDAY)), [4])
+        self.assertEqual((len(self.web.schedules), "another time" in self.web.schedules), (33, True))
+
+    def test_the_second_one_is_tried_again_when_blotato_refuses(self):
+        self.approved()
+        self.web.schedules["twin"] = dict(self.web.schedules[self.one(A2)], sid="twin")
+        self.web.fail["DELETE", "/v2/schedules/twin"] = 503
+        self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([35], {"twin"}))
+        self.assertIn(A2, self.data["posts"])  # its slot is not open while one waits
+        self.web.fail.clear()
+        self.assertEqual((self.deleted(self.told()), self.web.schedules), ([1], {}))
+
+
+class NotAllSeen(Known):
+    """C395: the Mini stopped looking at a closed week while posts of it still waited."""
+
+    def test_a_closed_week_is_checked_until_nothing_of_it_waits(self):
+        self.approved()
+        self.tick(MONDAY)
+        hidden = {i: self.web.schedules.pop(i) for i in (self.one(A2), self.one("eden/2026-12-06/facebook"))}
+        self.assertEqual((self.deleted(self.close()), self.web.schedules), ([33], {}))
+        self.assertEqual(self.told(), [])
+        self.cli("new-preview")
+        self.tick()  # another preview of the week does not end the check
+        self.web.schedules |= hidden
+        told = self.told(MONDAY + timedelta(hours=1))
+        self.assertEqual((self.deleted(told), self.web.schedules), ([2], {}))
+        self.assertIn(f"The issue for the week of 2026-11-30 · {self.code()} was closed", told[0])
+        self.assertEqual(self.data["previews"][1]["state"], "open")
+        self.assertEqual(self.told(), [])
+
+    def test_the_check_ends_when_the_time_of_the_last_post_has_passed(self):
+        self.approved()
+        self.web.schedules.pop(self.one(A2))
+        self.close(MONDAY)
+        self.tick(at(1, 13))
+        with patch.object(self.web, "calls", []) as calls:
+            self.tick()
+            self.assertEqual(sum(c[2] == "/v2/schedules" for c in calls), 1)  # the permission sweep's own
+
+
+class NoRepeat(Known):
+    """C395: Monday and Sunday showed the same property, with the same photo and the same words."""
+
+    def facts_only(self, model, system, prompt, tokens):
+        return json.dumps([day["fact"] for day in json.loads(prompt)["days"]])
+
+    def posts(self):
+        """Each account's words and photos, as Blotato got them."""
+        pixels = {f"https://storage.example.invalid/{n}.jpg": data for n, data in self.uploads().items()}
+        return [(s["draft"]["accountId"], s["draft"]["content"]["text"], *(pixels[u] for u in s["draft"]["content"]["mediaUrls"]))
+                for s in self.web.schedules.values()]
+
+    def uploads(self):
+        tickets = [n for n, c in enumerate((c for c in self.web.calls if c[2] == "/v2/media/uploads"), 1)]
+        return dict(zip(tickets, self.web.uploaded, strict=True))
+
+    def screen(self, data, brand):
+        return b"\xff\xd8\xff " + data
+
+    def assert_no_repeat(self, count):
+        posts = self.posts()
+        self.assertEqual(len(posts), count)
+        for part in (1, 2):
+            self.assertEqual(len({(p[0], p[part]) for p in posts}), count)
+
+    def test_the_week_of_december_28(self):
+        with patch("base.DemoWriter.generate", self.facts_only):
+            self.assertTrue(self.tick(at(27, 9)))
+        self.comment("/approve " + self.code())
+        self.assertTrue(self.tick(at(27, 10)))
+        self.assert_no_repeat(35)
+        self.assertIn("Pecan Haven", self.repo.bodies[1].split("### E7 ")[1].split("###")[0])
+        self.assertEqual((self.deleted(self.close(at(27, 12))), self.web.schedules), ([35], {}))
+
+    def test_a_picture_that_was_filed_twice_in_companycam(self):
+        self.web.new_photo(108)
+        self.web.photos["102"]["uris"] = self.web.photos["101"]["uris"]
+        self.approved()
+        self.assert_no_repeat(35)
+
+    def test_what_an_account_has_already_is_not_shown_there_again(self):
+        """A2 was left out, and the new preview began again with the newest photo, which A1 had."""
+        self.approved(" drop A2")
+        self.cli("new-preview")
+        self.tick()
+        self.comment("/approve " + self.code(1), issue=2)
+        self.tick()
+        self.assert_no_repeat(35)
 
 
 class WrongWeek(Known):
@@ -622,10 +719,9 @@ class OldLedger(Known):
             with self.subTest(command=command):
                 self.setUp()
                 self.approved()
-                for field in ("ties", "made"):
-                    del self.data[field]
+                del self.data["ties"]
                 for row in self.data["posts"].values():
-                    del row["schedule"]
+                    del row["schedule"], row["text"]
                 del self.data["previews"][0]["approval"]
                 self.save()
                 self.now = MONDAY
@@ -634,7 +730,7 @@ class OldLedger(Known):
                 self.cli(command, *["702"] * (command == "remove"))
                 self.assertFalse(doomed & set(self.web.schedules))
                 self.assertEqual(len(self.web.schedules), 32)
-                told = self.close()  # this ledger never saved a calendar ID, so every post is left to Hank
+                told = self.close()  # this ledger never saved a calendar ID or the words, so every post is left to Hank
                 self.assertEqual((self.deleted(told), told[0].count(" CT · ")), ([0], 32))
 
     def test_an_approval_from_an_earlier_version_sends_nothing_more(self):

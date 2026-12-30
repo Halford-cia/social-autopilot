@@ -18,9 +18,9 @@ from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, forget_daily, queue_email, valid_address
 from .media import media_picker, photo_ref, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
+from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render, slots
 from .sources import check, refresh_repo
-from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, message, name, sweep, take_down, today, told, waiting
+from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, matches, message, name, past, sweep, take_down, today, told, waiting
 from .workflow import LEAD, BadApproval, approval, close_out, schedule
 from .writing import write_week
 
@@ -29,10 +29,9 @@ LEDGER = {
     "previews": [],  # one per issue: week, brands, code, exact body, state, its repository, the comments already
     # answered, the photo under each post number. "shut": its week is over or was stopped, and it is read no more.
     # "retired": the Mini closed it for a newer one
-    "posts": {},  # brand/date/platform: what happened to it, and the photo and job it carries
+    "posts": {},  # brand/date/platform: what happened to it, its words, photo and job. "stopped": the issue Hank closed
     "uploads": {},  # brand/date/approved photo: its Blotato address
     "ties": {},  # Blotato address: the photo and job behind it. Nothing ever removes one
-    "made": {"before": [], "posts": {}},  # just sent, calendar ID not known yet: the IDs before, and the words sent
     # What the next message to Hank is about. weeks: the issues he closed. unsent: old emails an update dropped
     "check": {"deleted": [], "refused": [], "weeks": [], "photos": [], "public": [], "unsent": []},
     "restored": False,  # the ledger came from a backup: nothing is scheduled until Hank starts clean
@@ -348,7 +347,7 @@ class Cycle:
     def look(self):
         """Read the calendar, and save the IDs of new posts."""
         calendar = waiting(self.api)
-        claim(self.store.data, calendar, self.clock())
+        claim(self.store.data, calendar)
         self.store.save()
         return calendar
 
@@ -529,42 +528,53 @@ class Cycle:
                 if old:
                     preview["retired"] = True
                     self.store.save()
+        # A post of a closed week that was not found then can still turn up. Asked until its time has passed.
+        if any(row.get("stopped") and not past(row["time"], self.clock()) for row in self.rows(week).values()):
+            self.take_back(week)
         self.clear.add(week)
 
     def stop(self, week, closed):
         """Nothing more of this week is scheduled from any preview there is, and the posts the Mini made for it are
-        deleted by their saved ID, wherever Hank moved them. The closed issue is read again in every cycle, so a refused
-        delete is tried again. A slot is open again only if its post was deleted."""
+        deleted. The closed issue is read again in every cycle, so a refused delete is tried again."""
         data, previews = self.store.data, self.previews(week)
         if week in data["redraft"] and any(p["state"] != "replaced" for p in previews):
             data["redraft"].remove(week)  # asked for before the issue that Hank closed now
         if week not in data["redraft"]:
             for preview in previews:
                 preview["state"] = "cancelled"
-        about = sorted({*data["check"]["weeks"], f"{week} · {closed['code']}"})
-        if not closed.get("noticed"):  # each closing is told at once, also a second one of the same week
-            closed["noticed"], data["check"]["weeks"] = True, about
+        label = f"{week} · {closed['code']}"
+        for row in self.rows(week).values():
+            row.setdefault("stopped", label)
+        news = [] if closed.get("noticed") else [label]  # each closing is told at once, also a second one of the same week
+        closed["noticed"] = True
+        if self.take_back(week, news):
+            for preview in self.watched(week):
+                self.shut(preview)
+            self.clear.add(week)
+
+    def take_back(self, week, news=()):
+        """Delete what waits of a closed week: by its saved ID wherever Hank moved it, or as `matches` knows it. True once
+        none of it waits. Only a slot whose post was deleted is open again."""
+        data, check = self.store.data, self.store.data["check"]
+        rows = {key: row for key, row in self.rows(week).items() if row.get("stopped")}
+        check["weeks"] = sorted({*check["weeks"], *news})
         self.store.save()
-        rows = {row["schedule"]: key for key, row in self.rows(week).items() if row.get("schedule")}
         try:
-            calendar = waiting(self.api)
-            calendar = take_down(self.store, self.api, calendar, [w for w in calendar if w.id in rows], self.clock())
+            calendar = self.look()
+            mine = {w.id: key for w in calendar for key, row in rows.items() if w.id == row.get("schedule") or matches(row, w)}
+            calendar = take_down(self.store, self.api, calendar, [w for w in calendar if w.id in mine], self.clock())
         except Exception:  # noqa: BLE001 - the message says to look in Blotato, and the next cycle tries again
             self.failed = True
-            return
-        left = {w.id for w in calendar}
-        for schedule, key in rows.items():
-            if schedule not in left and data["posts"][key].get("deleted"):
+            return False
+        if mine and (check["deleted"] or check["refused"]):
+            check["weeks"] = sorted({*check["weeks"], *(row["stopped"] for row in rows.values())})
+        left = {mine[w.id] for w in calendar if w.id in mine}
+        for key in rows.keys() - left:
+            if rows[key].get("deleted"):
                 del data["posts"][key]
-        if data["check"]["deleted"] or data["check"]["refused"]:
-            data["check"]["weeks"] = about
         self.store.save()
-        if left & rows.keys():
-            self.failed = True
-            return
-        for preview in self.watched(week):
-            self.shut(preview)
-        self.clear.add(week)
+        self.failed |= bool(left)
+        return not left
 
     def shut(self, preview):
         """Close an issue and never read it again. A closing that failed is tried again, but not for ever: Hank may
@@ -722,9 +732,6 @@ class Cycle:
             close_out(batch, self.store)
             return True
         check(batch["brand"], self.cfg, captions(batch), live=True)
-        made = self.store.data["made"]
-        if not made["posts"]:  # what is in the calendar now cannot be a post that is made next
-            made["before"] = sorted(w.id for w in waiting(self.api))
         return schedule(batch, preview["approval"]["drop"], self.store, self.api, self.clock,
                         current=self.destinations(batch["brand"]), recheck=self.recheck, photo=self.photo,
                         gbp_count=self.gbp_counter(batch))
@@ -851,9 +858,6 @@ class Cycle:
                 self.store.save()
             return draft["captions"]
 
-        company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
-        pick = media_picker(brand, cfg, company_key, removed=self.store.data["removed"])
-
         # A post that waits at one of this week's times, such as one Hank moved there, takes that one slot and no more.
         busy = {(w.place, datetime.fromisoformat(w.time)) for w in waiting(self.api) if w.time}
 
@@ -861,6 +865,13 @@ class Cycle:
             row = f"{brand}/{when.date().isoformat()}/{platform}"
             return (row in self.store.data["posts"] or when - self.clock() < LEAD
                     or (place(destinations[platform]), when) in busy)
+
+        # What an earlier preview of this week put on an account that is offered now is not picked again.
+        offered = {(brand, p) for when in slots(brand, start) for p in destinations if not taken(when, p)}
+        used = {row["photo"] for slot, row in self.store.data["posts"].items() if row.get("photo")
+                and tuple(slot.split("/")[::2]) in offered and in_week(slot, start.isoformat())}
+        company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
+        pick = media_picker(brand, cfg, company_key, removed=used.union(self.store.data["removed"]))
 
         def media(source):
             picked = pick(source)

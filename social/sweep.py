@@ -58,29 +58,20 @@ def clock_time(stamp):
     return f"{datetime.fromisoformat(stamp).astimezone(CT):%a %b %d, %I:%M %p} CT"
 
 
-def claim(data, calendar, now):
-    """Save Blotato's own ID of each post the Mini just made, and the time it shows for each: Hank can move a post.
+def matches(row, post):
+    """Same account, time and words as a post the Mini made: then it is the Mini's own, also a second one."""
+    return bool(row.get("text")) and post.place == row["to"] and same_time(post.time, row["due"]) and (
+        post.text.split() == row["text"].split())
 
-    Blotato does not return the ID, so it is read from the calendar: the one entry that was not there before
-    the Mini began to send, and that is exactly what it sent. If a second new entry on that feed has the same
-    words or photo, or the post was changed already, the ID is not sure and none is saved. A post Blotato did
-    not confirm gets one look only: later, Hank may have made it by hand.
-    """
-    made = data["made"]
-    fresh = [w for w in calendar if w.id not in made["before"]]
-    for key, text in list(made["posts"].items()):
-        row, words = data["posts"].get(key, {}), text.split()
-        media = {row["media"]} if row.get("media") else set()
-        like = [w for w in fresh if w.platform == key.split("/")[2] and (w.text.split() == words or media & w.urls)]
-        sure = row.get("status") in OPEN and len(like) == 1 and (
-            like[0].text.split() == words and like[0].urls == media and like[0].place == row["to"]
-            and same_time(like[0].time, row["due"]))
-        if sure:
-            row.update(schedule=like[0].id, status="scheduled")  # also when Blotato's reply was lost
-        if sure or row.get("status") not in OPEN or not row.get("id") or past(row["due"], now):
-            del made["posts"][key]
+
+def claim(data, calendar):
+    """Save Blotato's own ID of each post the Mini made, which only the calendar shows, and its time: Hank can move it. A
+    post that is found there arrived, also if the reply was lost."""
     times = {w.id: w.time for w in calendar}
     for row in data["posts"].values():
+        found = [w.id for w in calendar if matches(row, w)]
+        if found and row["status"] in OPEN and row.get("schedule") not in times:
+            row.update(schedule=found[0], status="scheduled")
         row["time"] = times.get(row.get("schedule")) or row.get("time") or row["due"]
 
 
@@ -115,13 +106,13 @@ def sweep(store, api, now, permitted):
     found) or "retry" (CompanyCam gave no answer: nothing is deleted on a guess, and the next cycle asks again).
     Photos Hank removed himself need no answer from CompanyCam. Stay Eden's own photos are only looked at then.
 
-    A post is found by its photo's address, which belongs to one post number of ours, so one that Hank moved, reworded
-    or copied is found too, on any feed. A post of the last day counts as well, so that Hank hears about it.
+    A post is found by its photo's address, which belongs to one post number of ours, so one that Hank moved, reworded or
+    copied is found too, on any feed, or as `matches` knows it. One of the last day counts too, so that Hank hears of it.
     """
     data, removed = store.data, store.data["removed"]
     posts, ties, check, withdrawn = data["posts"], data["ties"], data["check"], data["withdrawn"]
     calendar = waiting(api)
-    claim(data, calendar, now)
+    claim(data, calendar)
     # Just removed by Hank, or never finished: their earlier posts are all named, whatever their age.
     again = {photo for photo, tie in withdrawn.items() if "waited" not in tie}
     asked = {url for w in calendar for url in w.urls} | {
@@ -135,7 +126,8 @@ def sweep(store, api, now, permitted):
         check["photos"] = sorted(names.union(check["photos"]))
         withdrawn.update(fresh)
 
-    doomed = [w for w in calendar if w.urls & held.keys()]
+    sent = [row for row in posts.values() if row.get("media") in held and row["status"] in (*OPEN, "withdrawn")]
+    doomed = [w for w in calendar if w.urls & held.keys() or any(matches(row, w) for row in sent)]
     calendar = take_down(store, api, calendar, doomed, now)
     here = {w.id for w in calendar}
     for key, row in sorted(posts.items()):

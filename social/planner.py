@@ -5,7 +5,7 @@ import json
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .editorial import BOOK, BRANDS, CARDS, validate_caption
+from .editorial import BOOK, BRANDS, CARDS, material, validate_caption
 
 CT = ZoneInfo("America/Chicago")
 TIMES = {
@@ -33,20 +33,32 @@ def slots(brand, start):
     return [datetime.combine(start + timedelta(days=i), time(*TIMES[brand][i]), CT) for i in range(7)]
 
 
+def week_cards(brand, start):
+    """The week's seven cards. No fact comes twice, and so no Stay Eden property and none of its photos: a day whose own
+    card would repeat one takes the card whose fact comes again last after this week. A card twice means none was left."""
+    facts = [material(brand, card)["fact"] for card in range(len(CARDS[brand]))]
+    ahead = [((start - ANCHOR).days + day) % len(facts) for day in range(7 + len(facts))]
+    later, cards = [facts[card] for card in ahead[7:]], []
+    for own in ahead[:7]:
+        free = [card for card in range(len(facts)) if facts[card] not in [facts[used] for used in cards]]
+        cards.append(own if own in free else max(free, key=lambda card: later.index(facts[card]), default=cards[0]))
+    return cards
+
+
 def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, platform: False):
     """Seven days for one brand. `media(card source)` returns {"sha", "link", "source"} for a cleared
     photo kept on the Mini, or None. Only destinations Blotato verified are listed. `taken` leaves out
     what an earlier preview already sent and slots that have passed."""
     if start.weekday() != 0 or brand not in CARDS:
         raise ValueError("Expected a brand and a Monday in Central Time")
-    cards = [((start - ANCHOR).days + i) % len(CARDS[brand]) for i in range(7)]
+    cards = week_cards(brand, start)
     texts = compose(brand, start, cards) if compose else [CARDS[brand][n][1] for n in cards]
     if len(texts) != 7:
         raise ValueError("Expected seven captions")
     days = []
     for i, (card, text, when) in enumerate(zip(cards, texts, slots(brand, start), strict=True)):
         validate_caption(brand, card, text)
-        feeds = [p for p in FEEDS[brand] if p in destinations and not taken(when, p)]
+        feeds = [p for p in FEEDS[brand] if p in destinations and card not in cards[:i] and not taken(when, p)]
         photo = media(CARDS[brand][card][0]) if feeds else None
         days.append(
             dict(
@@ -57,6 +69,7 @@ def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, 
                 # Instagram has no text-only post.
                 platforms=[p for p in feeds if photo or p != "instagram"],
                 time=when.isoformat(),
+                repeat=card in cards[:i],
             )
         )
     return dict(brand=brand, week=start.isoformat(), destinations=json.loads(json.dumps(destinations)), days=days)
@@ -146,7 +159,9 @@ def render(batches, earlier=()):
         for day in batch["days"]:
             stamp = datetime.fromisoformat(day["time"]).strftime("%a %b %d, %I:%M %p CT")
             lines += [f"### {day['id']} · {stamp}", ""]
-            if left := [LABELS[p] for p in FEEDS[brand] if p in batch["destinations"] and p not in day["platforms"]]:
+            if day.get("repeat"):
+                lines += ["No post: every card would repeat words or a photo of this week.", ""]
+            elif left := [LABELS[p] for p in FEEDS[brand] if p in batch["destinations"] and p not in day["platforms"]]:
                 lines += [f"Not offered: {', '.join(left)}. Already handled, its time has passed, another post waits there "
                           "then, or no photo was cleared for Instagram.", ""]
             if not day["platforms"]:

@@ -129,7 +129,8 @@ class AtTheMoment(Look):
 
     def test_only_what_was_deleted_is_kept_for_later(self):
         self.approved()
-        self.web.schedules["copy"] = dict(self.web.schedules[self.one("acacia/2026-12-01/facebook")], sid="copy")
+        self.web.schedules["copy"] = dict(self.web.schedules[self.one("acacia/2026-12-01/facebook")], sid="copy",
+                                          scheduledAt="2026-12-02T18:15:00Z")
         self.repo.by_hank.add(1)
         with patch("social.mail.send_email", side_effect=OSError), self.assertRaises(OSError):
             self.tick(MONDAY)
