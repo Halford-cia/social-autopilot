@@ -703,11 +703,20 @@ class RemoveMoved(CommandLine):
         self.assertEqual(self.cli("remove", "702")[0], 0)
         self.assertEqual(len(self.web.schedules), 35 - 3)
 
-    def test_without_companycam_it_deletes_what_it_knows_and_says_so(self):
+    def test_without_companycam_nothing_is_done_and_it_says_so(self):
         self.web.fail["GET", "/v2/projects"] = 503
+        code, text = self.cli("remove", "703", answers=())
+        self.assertEqual((code, len(self.web.schedules), self.data["removed"]), (1, 35, []))
+        self.assertTrue(text.startswith("NOT DONE: nothing was changed. CompanyCam did not say which photos are in job 703."))
+
+    def test_every_photo_of_the_job_is_excluded_also_those_never_used(self):
+        for n in range(200, 230):
+            self.web.photos[str(n)] = self.web.photos["103"] | {"id": n}
         code, text = self.cli("remove", "703")
-        self.assertEqual((code, len(self.web.schedules)), (1, 35 - 3))
-        self.assertIn("NOT CHECKED: CompanyCam did not say which photos are in job 703 now", text)
+        self.assertEqual((code, len(self.data["removed"])), (0, 32))
+        self.assertEqual(text.count("CompanyCam photo "), 40)  # 20 on the screen, 20 in the message, and how many more
+        self.assertEqual(text.count("and 12 more"), 2)
+
 
 
 class SlowUpload(CommandLine):

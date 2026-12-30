@@ -18,7 +18,7 @@ from .claude import validate_limits
 from .inbox import process_inbox
 from .mail import flush, forget_daily, queue_email, valid_address
 from .media import media_picker, photo_ref, recheck_company, recheck_repo
-from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render, slots
+from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
 from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, message, name, sweep, take_down, today, told, waiting
 from .workflow import LEAD, BadApproval, approval, close_out, schedule
@@ -36,7 +36,7 @@ LEDGER = {
     # What the next message to Hank is about. weeks: the issues he closed. unsent: old emails an update dropped
     "check": {"deleted": [], "refused": [], "weeks": [], "photos": [], "public": [], "unsent": []},
     "restored": False,  # the ledger came from a backup: nothing is scheduled until Hank starts clean
-    "start": "",  # after that: the Sunday from which weeks are drafted again. No earlier week ever is
+    "start": "",  # after that: the Monday of the first week that is offered again
     "removed": [],  # photos Hank took out for good
     "withdrawn": {},  # each withdrawn photo Hank is reminded of, whom to ask about it, and the photo posts that waited
     "settings": {},  # the last good label and mailbox: a broken config.json never stops a withdrawal
@@ -229,7 +229,7 @@ def request_preview(store, today, week=None):
     data = store.data
     known = {p["week"] for p in data["previews"]} | {key.split("/")[1] for key in data["drafts"]}
     current = [w for w in known if date.fromisoformat(w) + timedelta(days=7) > today and week in (None, w)
-               and w > data["start"]]
+               and w >= data["start"]]
     if not current:
         return None
     week = max(current)
@@ -247,17 +247,18 @@ def request_preview(store, today, week=None):
 
 
 def start_clean(store, today):
-    """After a restored backup: no week the old ledger could know is ever offered again. Returns the Sunday to start."""
-    data = store.data
-    weeks = [p["week"] for p in data["previews"]] + [key.split("/")[1] for key in data["drafts"]]
-    sunday = today + timedelta(days=6 - today.weekday() or 7)
-    data["start"] = max([sunday.isoformat()] + [(date.fromisoformat(w) + timedelta(days=6)).isoformat() for w in weeks])
+    """After a restored backup nobody knows what was approved since. So no week that begins within 14 days is offered, and
+    no earlier preview can approve anything. Returns the Monday of the first week after that."""
+    data, first = store.data, today + timedelta(days=21 - today.weekday())
     for preview in data["previews"]:
         if preview["state"] in ("open", "approved"):
             preview["state"] = "outdated"
-    data.update(restored=False, redraft=[])
-    store.save()
-    return data["start"]
+    data.update(restored=False, redraft=[], start=first.isoformat())
+    queue_email(store, " + ".join(BRANDS.values()) + f" · the next preview is for the week of {first}",
+                "The Mini's records are from a backup. It cannot know what was approved since, so it offers nothing for any week "
+                f"that begins before {first:%A, %B %d}. That week's preview comes in the week before it. Posts that wait in "
+                "Blotato still go out. If you need others until then, make them there: https://my.blotato.com")
+    return first
 
 
 NOT_SCHEDULED = {
@@ -770,7 +771,7 @@ class Cycle:
                 self.store.save()
         # After a closing only Hank asks for another preview, also of a brand that was not in the closed one.
         stopped = start and any(p["state"] == "cancelled" for p in self.previews(start.isoformat()))
-        if start and start not in asked and not stopped and self.today.isoformat() >= self.store.data["start"]:
+        if start and start not in asked and not stopped and start.isoformat() >= self.store.data["start"]:
             self.prepare(start)
 
     def prepare(self, start):
@@ -788,7 +789,7 @@ class Cycle:
             self.tell(
                 BRANDS,
                 f"nothing left to approve for the week of {week}",
-                "Every post of that week was already handled, or its time has passed.\n\n"
+                "Every post of that week was already handled, its time has passed, or another post waits there then.\n\n"
                 + "\n".join(self.earlier(week))
                 + (f"\n\n{self.stop_line(week)}" if self.watched(week) else ""),
                 once=f"{identity([drafts[f'{b}/{week}']['batch'] for b in empty])}/empty",
@@ -853,21 +854,13 @@ class Cycle:
         company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
         pick = media_picker(brand, cfg, company_key, removed=self.store.data["removed"])
 
+        # A post that waits at one of this week's times, such as one Hank moved there, takes that one slot and no more.
+        busy = {(w.place, datetime.fromisoformat(w.time)) for w in waiting(self.api) if w.time}
+
         def taken(when, platform):
             row = f"{brand}/{when.date().isoformat()}/{platform}"
-            return row in self.store.data["posts"] or when - self.clock() < LEAD
-
-        # Whoever made it: after a restored backup the Mini does not know its own posts, and would send them twice.
-        busy = {(w.place, datetime.fromisoformat(w.time)) for w in waiting(self.api) if w.time}
-        if any((place(target), when) in busy and not taken(when, platform)
-               for when in slots(brand, start) for platform, target in destinations.items()):
-            return self.tell(
-                [brand], f"the week of {start} is not offered",
-                "Blotato already shows a post on one of these accounts at one of that week's times, and the Mini has no record "
-                "of it. So that nothing goes out twice, that week gets no preview while the post waits there. The Mini looks "
-                "again every 15 minutes. If you want a preview, move or delete the post: https://my.blotato.com",
-                once=f"{self.today}/{brand}/{start}/occupied",
-            )
+            return (row in self.store.data["posts"] or when - self.clock() < LEAD
+                    or (place(destinations[platform]), when) in busy)
 
         def media(source):
             picked = pick(source)

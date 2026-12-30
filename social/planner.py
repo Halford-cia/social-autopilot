@@ -146,9 +146,10 @@ def render(batches, earlier=()):
         for day in batch["days"]:
             stamp = datetime.fromisoformat(day["time"]).strftime("%a %b %d, %I:%M %p CT")
             lines += [f"### {day['id']} · {stamp}", ""]
+            if left := [LABELS[p] for p in FEEDS[brand] if p in batch["destinations"] and p not in day["platforms"]]:
+                lines += [f"Not offered: {', '.join(left)}. Already handled, its time has passed, another post waits there "
+                          "then, or no photo was cleared for Instagram.", ""]
             if not day["platforms"]:
-                lines += ["Nothing to approve here: already handled, its time has passed, or no photo was cleared "
-                          "for Instagram.", ""]
                 continue
             if day["photo"]:
                 link = day["photo"]["link"]

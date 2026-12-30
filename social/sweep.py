@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from .api import RemoteError, pages
-from .media import photo_ref
 from .planner import BRANDS, CT, LABELS, named, place
 
 DAY = timedelta(days=1)
@@ -176,7 +175,7 @@ def message(store, api):
                     f"{CLI} new-preview --week {issue.split(' · ')[0]}")
     if check["photos"]:
         text.append("Withdrawn, or changed in CompanyCam after you approved it:\n"
-                    + "\n".join("  " + photo for photo in check["photos"]))
+                    + "\n".join("  " + photo for photo in few(check["photos"])))
     if check["public"]:
         text.append("The Mini cannot tell what became of these posts with it. They may be public. Look on the platform, and "
                     "take down there what you find:\n" + "\n".join("  " + line for line in check["public"]))
@@ -214,11 +213,12 @@ def listed(data, posts, stuck=()):
 
 
 def find_photos(data, what, post=None, filed=()):
-    """{photo: job} of the photos Hank means: a CompanyCam job number (all its photos), or a preview's code and a number.
+    """{photo: job} of the photos Hank means: a CompanyCam job number (every photo, known here or not), or a preview's code
+    and a number.
 
     Every preview keeps the photo it showed under each number, so a code and a number never change
     meaning. A number alone is accepted only while it has meant one photo in every preview there is.
-    filed: the photos CompanyCam has under that job now, because one can be moved there after its approval.
+    filed: every photo CompanyCam has under that job now. One can be missing here, or moved there after its approval.
     "photo" and its number or file name needs no ledger: filed is then the photo itself, as it was found.
     """
     previews = data["previews"]
@@ -230,10 +230,7 @@ def find_photos(data, what, post=None, filed=()):
     if post is None and what.isdecimal():
         known = [(p["photo"], p["project"]) for preview in previews for p in preview.get("photos", {}).values()]
         known += [(row["photo"], row["project"]) for row in data["posts"].values() if row.get("photo")]
-        for draft in data["drafts"].values():
-            sources = [d["photo"]["source"] for d in draft.get("batch", {}).get("days", []) if d["photo"]]
-            known += [(photo_ref(s), s.get("project_id")) for s in sources]
-        if photos := {photo: job for photo, job in known if job == what or photo in filed}:
+        if photos := dict.fromkeys(filed, what) | {photo: job for photo, job in known if job == what or photo in filed}:
             return photos
         raise Unclear(f"No photo is known from CompanyCam job {what}. {BY_ID}")
     code, number = (what.lower(), post.upper()) if post else (None, what.upper())
@@ -250,6 +247,11 @@ def find_photos(data, what, post=None, filed=()):
         + [f"  remove {preview['code']} {number}    week of {preview['week']} · {name(shown['photo'], shown['project'])}"
            for preview, shown in hits[-8:]] + [BY_ID]
     ))
+
+
+def few(photos):
+    """A whole job can have hundreds."""
+    return photos[:20] + [f"and {len(photos) - 20} more"] * (len(photos) > 20)
 
 
 def name(photo, job):

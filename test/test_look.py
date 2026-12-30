@@ -191,7 +191,7 @@ class Restored(Look):
         self.assert_no_promise(notices[0])
         self.assertEqual(self.cli("new-preview")[0], 1)
 
-    def test_a_clean_week_starts_on_the_next_sunday_and_never_offers_an_older_slot(self):
+    def test_after_a_clean_start_no_week_within_14_days_is_offered(self):
         self.before_approval()
         self.now = MONDAY
         code, text = self.cli("start-clean", answers=("no",))
@@ -200,30 +200,28 @@ class Restored(Look):
         self.assertEqual((code, len(self.data["drafts"]), "start-clean" in text), (1, 2, True))
         code, text = self.cli("start-clean")
         self.assertEqual((code, self.data["restored"]), (0, False))
-        self.assertIn("Sunday, December 06", text)
+        self.assertIn("the week of Monday, December 21", text)  # December 14 is just within the 14 days
         self.hank_deletes()
         self.comment("/approve " + self.code())
-        for day in range(1, 6):
+        for day in range(1, 15):
             self.tick(at(day, 9))
-        self.assertEqual(self.cli("new-preview")[0], 1)
+            self.assertEqual(self.cli("new-preview")[0], 1)
         self.assertEqual((len(self.web.sent), len(self.repo.titles)), (35, 1))
-        self.tick(at(6, 9))
-        self.assertEqual([p["week"] for p in self.data["previews"]], ["2026-11-30", "2026-12-07"])
+        self.assertEqual([s.split(" · ")[1] for s in self.subjects()],
+                         ["the next preview is for the week of 2026-12-21", "the week of 2026-11-30: your comment changed nothing"])
+        self.tick(at(15, 9))
+        self.assertEqual([p["week"] for p in self.data["previews"]], ["2026-11-30", "2026-12-21"])
         self.comment("/approve " + self.code(1), issue=2)
-        self.tick(at(6, 10))
+        self.tick(at(15, 10))
         self.assertEqual((len(self.web.sent), len(self.web.schedules)), (70, 35))
-        self.assertTrue(all(s["scheduledAt"] > "2026-12-07" for s in self.web.schedules.values()))
+        self.assertTrue(all(s["scheduledAt"] > "2026-12-21" for s in self.web.schedules.values()))
 
-    def test_on_a_sunday_the_week_that_starts_tomorrow_is_not_offered(self):
-        """C377 P1: a backup from before the preview made the Mini post Thursday's words twice."""
-        self.approved()
-        backup = json.dumps(self.data | {"previews": [], "drafts": {}, "posts": {}, "save": "older"})
-        self.restore(backup)
-        self.assertEqual(self.cli("start-clean")[0], 0)
-        self.assertEqual(self.data["start"], "2026-12-06")
-        self.advance(SUNDAY + timedelta(hours=3))
-        self.advance(MONDAY)
-        self.assertEqual((self.data["previews"], len(self.repo.titles)), ([], 1))
+    def test_the_first_week_after_the_14_days_whatever_the_day_of_the_start(self):
+        for day, first in ((6, "2026-12-21"), (7, "2026-12-28"), (8, "2026-12-28"), (13, "2026-12-28"), (14, "2027-01-04")):
+            with self.subTest(day=day):
+                self.now = at(day, 9)
+                self.assertEqual(self.cli("start-clean")[0], 0)
+                self.assertEqual(self.data["start"], first)
 
     def test_an_approved_week_in_the_backup_is_not_finished(self):
         self.tick()
@@ -278,9 +276,8 @@ class Restored(Look):
         self.restore(backup)
         self.now = MONDAY
         self.assertEqual(self.cli("start-clean")[0], 0)
-        for args in ((self.code_before, "A2"), ("702",)):
-            code, text = self.cli("remove", *args, answers=())
-            self.assertEqual((code, "remove photo 12345" in text), (1, True))
+        code, text = self.cli("remove", self.code_before, "A2", answers=())
+        self.assertEqual((code, "remove photo 12345" in text), (1, True))
         for wrong in ("999", "x", "a/../b"):
             code, text = self.cli("remove", "photo", wrong, answers=())
             self.assertEqual((code, "was not found" in text), (1, True))
@@ -289,15 +286,33 @@ class Restored(Look):
         self.assertEqual((code, self.data["removed"]), (0, ["companycam/102"]))
         self.assertIn("CompanyCam photo 102 from job 702", text)
         self.assertEqual(self.cli("remove", "photo", "serenity-2.webp")[0], 0)
+        self.assertEqual(self.cli("remove", "703")[0], 0)  # a job works too, although the ledger knows nothing of it
         self.hank_deletes()
-        self.tick(at(6, 9))
+        self.tick(at(15, 9))
         shown = {p["photo"] for p in self.data["previews"][0]["photos"].values()}
-        self.assertEqual(len(shown), 14 - 1)  # one Acacia photo fewer, and another view of the Stay Eden room
-        self.assertFalse(shown & {"companycam/102", "repo/public/images/serenity-2.webp"})
+        self.assertEqual(len(shown), 14 - 2)  # two Acacia photos fewer, and another view of the Stay Eden room
+        self.assertFalse(shown & {"companycam/102", "companycam/103", "repo/public/images/serenity-2.webp"})
+
+    def test_a_job_removed_again_excludes_the_photo_that_the_backup_does_not_know(self):
+        """C392: the backup knew one of two photos. The other was offered again without a word."""
+        for number in ("102", "103"):
+            self.web.photos[number]["project_id"] = 701
+        self.approved()
+        backup = json.loads(json.dumps(self.data))
+        for preview in backup["previews"]:
+            preview["photos"] = {n: p for n, p in preview["photos"].items() if p["photo"] != "companycam/102"}
+        backup["posts"] = {k: r for k, r in backup["posts"].items() if r["photo"] != "companycam/102"}
+        self.restore(json.dumps(backup | {"drafts": {}, "save": "older"}))
+        self.now = MONDAY
+        self.assertEqual(self.cli("start-clean")[0], 0)
+        code, text = self.cli("remove", "701")
+        self.assertEqual((code, self.data["removed"]), (0, [f"companycam/{n}" for n in (101, 102, 103)]))
+        self.assertIn("CompanyCam photo 102 from job 701", text)
+
 
 
 class NeverTwice(Look):
-    """C387: a week approved early was offered again after a restore, and all 35 posts went out twice."""
+    """C387 and C392: an approved week was offered again after a restore, and its posts went out twice."""
 
     def paused_then_restored(self):
         """Paused over Sunday and Monday, so on Tuesday the Mini offers the week after. Then Saturday's backup is back."""
@@ -314,28 +329,50 @@ class NeverTwice(Look):
         self.assertEqual(self.cli("start-clean")[0], 0)
         self.mail.clear()
 
-    def test_a_week_with_unknown_posts_at_its_times_is_not_offered(self):
+    def test_a_week_approved_before_the_restore_goes_out_once(self):
         self.paused_then_restored()
-        for hour in (8, 9, 19):
-            self.assertTrue(self.advance(at(13, hour)))
-        self.assertEqual((len(self.repo.titles), len(self.web.schedules)), (2, 35))
-        told = [m[2] for m in self.mail if m[1].endswith(" · the week of 2026-12-14 is not offered")]
-        self.assertEqual((len(told), len(self.mail)), (2, 2))  # one per brand, once a day
-        self.advance(at(20, 23))
-        self.assertEqual(len(self.web.listed), 70)
+        moved = next(i for i, s in self.web.schedules.items() if s["draft"]["accountId"].startswith("eden-facebook"))
+        self.move(moved, "2026-12-15T02:30:00Z")  # an hour later: the last match by time is gone
+        for day in range(11, 22):
+            for hour in (8, 19):
+                self.assertTrue(self.advance(at(day, hour)))
+        self.assertEqual((len(self.repo.titles), len(self.web.listed)), (2, 70))
         self.assertEqual(len({(p["account"]["id"], p["postTime"]) for p in self.web.listed}), 70)
+        self.assertEqual(self.subjects(), ["Stay Eden + Acacia Roofing · the next preview is for the week of 2026-12-28"])
+        self.assertIn("before Monday, December 28", self.mail[0][2])
+        self.advance(at(22, 9))
+        self.assertEqual((self.data["previews"][-1]["week"], self.data["previews"][-1]["brands"]), ("2026-12-28", ["eden", "acacia"]))
 
-    def test_one_post_is_enough_and_without_it_the_week_is_offered(self):
-        self.paused_then_restored()
-        keep = next(i for i, s in self.web.schedules.items() if s["draft"]["accountId"].startswith("acacia-google"))
-        self.hank_deletes(*(i for i in list(self.web.schedules) if i != keep))
-        self.advance(at(13, 9))
-        self.assertEqual(len(self.repo.titles), 2)
-        self.advance(at(13, 18))  # Stay Eden has none there, so it does not wait for ever
-        self.assertEqual(self.data["previews"][-1]["brands"], ["eden"])
-        self.hank_deletes(keep)
-        self.advance(at(13, 19))
-        self.assertEqual(self.data["previews"][-1]["brands"], ["eden", "acacia"])
+    def test_a_post_moved_into_the_next_week_takes_one_slot_only(self):
+        """C392: Sunday's Facebook post, moved to Tuesday at the same hour, cost Acacia the whole week's preview."""
+        self.approved()
+        moved = self.one("acacia/2026-12-06/facebook")
+        self.advance(at(3, 14))
+        self.move(moved, "2026-12-08T18:15:00Z")
+        self.advance(at(4, 9))
+        self.mail.clear()
+        self.advance(at(6, 9))
+        preview = self.data["previews"][-1]
+        self.assertEqual((preview["week"], preview["brands"], len(self.mail)), ("2026-12-07", ["eden", "acacia"], 1))
+        days = {d["id"]: d["platforms"] for d in self.data["drafts"]["acacia/2026-12-07"]["batch"]["days"]}
+        self.assertEqual(days.pop("A2"), ["instagram", "googlebusiness"])
+        self.assertEqual({len(feeds) for feeds in days.values()}, {3})
+        self.assertEqual(preview["body"].count("Not offered: "), 1)
+        self.assertIn("Not offered: Facebook Page. ", preview["body"].split("### A2 ")[1].split("### ")[0])
+        self.comment("/approve " + preview["code"], issue=2)
+        self.advance(at(6, 10))
+        self.advance(at(13, 23))
+        self.assertEqual(len(self.web.listed), 69)
+        self.assertEqual(len({(p["account"]["id"], p["postTime"]) for p in self.web.listed}), 69)
+
+    def test_a_post_moved_within_the_week_takes_one_slot_only(self):
+        self.approved(" drop A4")
+        self.advance(at(1, 7))
+        self.move(self.one("acacia/2026-12-01/facebook"), "2026-12-03T18:15:00Z")
+        self.assertEqual(self.cli("new-preview")[0], 0)
+        self.advance(at(1, 8))
+        days = {d["id"]: d["platforms"] for d in self.data["drafts"]["acacia/2026-11-30"]["batch"]["days"] if d["platforms"]}
+        self.assertEqual(days, {"A4": ["instagram", "googlebusiness"]})
 
     def test_a_post_at_another_time_or_on_another_account_does_not_matter(self):
         self.by_hand("own", "2026-12-02T18:00:00Z")
@@ -448,7 +485,8 @@ class StillTrue(Look):
         self.assertEqual(self.cli("start-clean")[0], 0)
         self.mail.clear()
         self.tick()
-        self.assertEqual(self.mail, [])
+        self.tick()
+        self.assertEqual(["the next preview is for" in s for s in self.subjects()], [True])
 
     def test_a_problem_that_lasts_is_still_told_after_a_mail_outage(self):
         self.approved()

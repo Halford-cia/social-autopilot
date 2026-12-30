@@ -13,7 +13,7 @@ from .issues import Issues
 from .media import job_photos, one_photo
 from .planner import BRANDS, CT, FEEDS, LABELS, place
 from .runtime import Cycle, State, check_destinations, read_settings, request_preview, start_clean
-from .sweep import CLI, LOOK, UNFINISHED, Unclear, find_photos, listed, message, name, remove, told, waiting
+from .sweep import CLI, LOOK, UNFINISHED, Unclear, few, find_photos, listed, message, name, remove, told, waiting
 
 DATA = Path.home() / "Library/Application Support/social-autopilot"
 CONFIG = DATA / "config.json"
@@ -67,26 +67,26 @@ def show(store, api):
 
 def remove_photo(what, post, api):
     """Name the photos, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
-    ledger, filed, unsure = DATA / "ledger", set(), False
+    ledger, filed = DATA / "ledger", set()
     if what == "photo":
         with suppress(Exception):  # then it is not found, and the answer below says so
             filed = one_photo(secret("COMPANYCAM_API_KEY"), post or "")
     if post is None and what.isascii() and what.isdecimal():
         try:
             filed = job_photos(secret("COMPANYCAM_API_KEY"), what)
-        except Exception:  # noqa: BLE001 - a job is also removed while CompanyCam is down
-            unsure = True
-            print(f"NOT CHECKED: CompanyCam did not say which photos are in job {what} now. If one was moved there after its "
-                  "approval, take it out with its preview's code and post number, or run this again later.")
+        except Exception:  # noqa: BLE001 - a part of the job must never look like all of it
+            print(f"NOT DONE: nothing was changed. CompanyCam did not say which photos are in job {what}. Run this again "
+                  f"later. If it cannot wait: {LOOK[0].lower() + LOOK[1:]}.")
+            return 1
     with State(ledger) as store:
         try:
             photos = find_photos(store.data, what, post, filed)
         except Unclear as exc:
             print(f"NOT DONE: nothing was changed. {exc}\nIf a customer withdrew: {LOOK[0].lower() + LOOK[1:]}.")
             return 1
-    print("\n".join(name(*photo) for photo in photos.items()))
+    print("\n".join(few([name(*photo) for photo in photos.items()])))
     # The ledger is free while the question waits, so a forgotten window never stops the permission check.
-    if not yes("Delete the waiting posts with this photo, copies too, and never use it again?"):
+    if not yes(f"Photos: {len(photos)}. Delete the waiting posts with them, copies too, and never use them again?"):
         print("NOT DONE: nothing was changed.")
         return 1
     with State(ledger) as store:
@@ -95,7 +95,7 @@ def remove_photo(what, post, api):
         except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on, and the message below says to look
             print(UNFINISHED)
             return 1
-        return show(store, api) or int(unsure)
+        return show(store, api)
 
 
 def new_preview(week):
@@ -121,12 +121,12 @@ def clean_week(api):
     print("\n".join([f"{LOOK}: https://my.blotato.com", f"Waiting there now: {len(lines)}", *lines]))
     print("Every post there still goes out. The Mini may not know it, so it may not be able to delete it later: delete now "
           "what must not go out. If you took out photos since the backup, run `remove` for them again after this.")
-    if not yes("Start clean? Earlier previews can then approve nothing more, and their weeks are never offered again."):
+    if not yes("Start clean? Earlier previews then approve nothing more, and no week that begins within 14 days is offered."):
         print("NOT DONE: nothing was changed.")
         return 1
     with State(DATA / "ledger") as store:
-        start = date.fromisoformat(start_clean(store, now().date()))
-    print(f"The next preview is made on {start:%A, %B %d}, for the week after it. Nothing is scheduled before you approve it.")
+        first = start_clean(store, now().date())
+    print(f"The next preview is for the week of {first:%A, %B %d}, and comes in the week before it. An email says so too.")
     return 0
 
 
