@@ -16,7 +16,11 @@ DAY = timedelta(days=1)
 OPEN = ("scheduled", "uncertain")
 CLI = ".venv/bin/python -m social.cli"
 LOOK = "Open Blotato's calendar and check both brands"
+UNFINISHED = f"The Mini could not finish. {LOOK}."
 Waiting = namedtuple("Waiting", "id platform place time urls text")
+
+
+BY_ID = "One photo can always be named by its number in CompanyCam: remove photo 12345"
 
 
 class Unclear(Exception):
@@ -36,6 +40,11 @@ def waiting(api):
         found.append(Waiting(item["id"], target.get("targetType"), place(dict(target, accountId=account)),
                              item.get("scheduledAt"), urls, content.get("text") or ""))
     return found
+
+
+def today(now, what):
+    """The key of something that is told once a day."""
+    return f"{now.astimezone(CT).date()}/{what}"
 
 
 def past(stamp, limit):
@@ -68,7 +77,7 @@ def claim(data, calendar, now):
             like[0].text.split() == words and like[0].urls == media and like[0].place == row["to"]
             and same_time(like[0].time, row["due"]))
         if sure:
-            row["schedule"] = like[0].id
+            row.update(schedule=like[0].id, status="scheduled")  # also when Blotato's reply was lost
         if sure or row.get("status") not in OPEN or not row.get("id") or past(row["due"], now):
             del made["posts"][key]
     times = {w.id: w.time for w in calendar}
@@ -76,22 +85,31 @@ def claim(data, calendar, now):
         row["time"] = times.get(row.get("schedule")) or row.get("time") or row["due"]
 
 
-def take_down(store, api, calendar, doomed):
-    """Delete these waiting posts. Returns the calendar as it is afterwards. A refused delete is tried in every cycle."""
+def take_down(store, api, calendar, doomed, now):
+    """Delete these waiting posts. Returns the calendar as it is afterwards. A refused delete is tried in every cycle. Hank
+    hears of it at once, and then once a day for each post, whatever was closed or withdrawn before."""
+    if not doomed:
+        return calendar
+    check, mailed = store.data["check"], store.data["mailed"]
     rows = {row.get("schedule"): row for row in store.data["posts"].values()}
     for post in doomed:
         try:
             api.delete("/schedules/" + quote(post.id, safe=""))
         except RemoteError:
             continue
-        store.data["check"]["deleted"].append(post.id)
+        check["deleted"].append(post.id)
         if post.id in rows:
             rows[post.id]["deleted"] = True
     store.save()  # before the second look, which can fail
-    return waiting(api) if doomed else calendar
+    calendar = waiting(api)
+    for i in sorted({post.id for post in doomed} & {w.id for w in calendar}):
+        if (once := today(now, "refused/" + i)) not in mailed:
+            mailed[once] = True
+            check["refused"].append(i)
+    return calendar
 
 
-def sweep(store, api, now, permitted, again=()):
+def sweep(store, api, now, permitted):
     """Delete every waiting post with a withdrawn photo. Returns (photos nobody could check, the calendar afterwards).
 
     permitted(tie) asks about the photo behind an address: "ok", "held" (withdrawn, moved, changed or not
@@ -100,12 +118,13 @@ def sweep(store, api, now, permitted, again=()):
 
     A post is found by its photo's address, which belongs to one post number of ours, so one that Hank moved, reworded
     or copied is found too, on any feed. A post of the last day counts as well, so that Hank hears about it.
-    again: photos whose earlier posts are all named, whatever their age.
     """
     data, removed = store.data, store.data["removed"]
-    posts, ties, check = data["posts"], data["ties"], data["check"]
+    posts, ties, check, withdrawn = data["posts"], data["ties"], data["check"], data["withdrawn"]
     calendar = waiting(api)
     claim(data, calendar, now)
+    # Just removed by Hank, or never finished: their earlier posts are all named, whatever their age.
+    again = {photo for photo, tie in withdrawn.items() if "waited" not in tie}
     asked = {url for w in calendar for url in w.urls} | {
         row["media"] for row in posts.values() if row.get("media")
         and (row["photo"] in again or row["status"] in OPEN and not past(row["time"], now - DAY))}
@@ -113,12 +132,12 @@ def sweep(store, api, now, permitted, again=()):
                 if media in asked and (tie["photo"] in removed or tie["project"])}
     held = {media: ties[media] for media, verdict in verdicts.items() if verdict == "held"}
     names = {name(tie["photo"], tie["project"]) for tie in held.values()}
-    if any(tie["photo"] not in data["withdrawn"] for tie in held.values()):
+    if fresh := {tie["photo"]: dict(tie) for tie in held.values() if tie["photo"] not in withdrawn}:
         check["photos"] = sorted(names.union(check["photos"]))
-    data["withdrawn"].update({tie["photo"]: tie for tie in held.values()})
+        withdrawn.update(fresh)
 
     doomed = [w for w in calendar if w.urls & held.keys()]
-    calendar = take_down(store, api, calendar, doomed)
+    calendar = take_down(store, api, calendar, doomed, now)
     here = {w.id for w in calendar}
     for key, row in sorted(posts.items()):
         if row.get("media") not in held and row.get("schedule") not in {w.id for w in doomed}:
@@ -128,40 +147,46 @@ def sweep(store, api, now, permitted, again=()):
         if not row.get("deleted") and (row["status"] in OPEN or row["photo"] in again):
             check["public"].append(f"{named(key)} · {LABELS[key.split('/')[2]]} · {clock_time(row['time'])}")
         row["status"] = "withdrawn"
-    if check["deleted"] or check["public"]:
+    if check["deleted"] or check["refused"] or check["public"]:
         check["photos"] = sorted(names.union(check["photos"]))
+    for tie in withdrawn.values():  # the daily reminder ends when all of these are gone
+        tie.setdefault("waited", [w.id for w in calendar if w.urls])
     return sorted({name(ties[m]["photo"], ties[m]["project"]) for m, v in verdicts.items() if v == "retry"}), calendar
 
 
 def message(store, api):
-    """The one message after a closing or a withdrawal, from the calendar as it is now. None: it could not be read.
-
-    Whoever asks for it sends or prints it at once. Nothing about the calendar is ever saved for later: only what was
-    deleted, and why, is kept until it is told.
-    """
+    """The one message after a closing or a withdrawal, from the calendar as it is now, sent or printed at once. None: it
+    could not be read. Nothing about the calendar is saved for later: only what was deleted, and why."""
     data = store.data
     try:
         calendar = waiting(api)
     except Exception:  # noqa: BLE001 - whatever failed, only the calendar itself can answer
         return None
     check, here = data["check"], {w.id for w in calendar}
-    count = len(set(check["deleted"]) - here)
-    text = [f"Deleted {count} post{'s' * (count != 1)}. Now o{LOOK[1:]}: https://my.blotato.com"]
-    for week in check["weeks"]:
-        text.append(f"The issue for the week of {week} was closed. Nothing more of that week is scheduled, even if the "
-                    f"issue is reopened. For a new preview of it, run this on the Mini:\n{CLI} new-preview --week {week}")
+    count, stuck = len(set(check["deleted"]) - here), here.intersection(check["refused"])
+    text = [f"Deleted {count} post{'s' * (count != 1)}. " + f"Now o{LOOK[1:]}: https://my.blotato.com"]
+    if stuck:
+        text.append(f"Blotato did not delete {len(stuck)}, marked below. The Mini tries again every 15 minutes: do not wait for it.")
+    if check["unsent"]:
+        text.append("The Mini was updated. These older emails were not sent, because they may be out of date:\n"
+                    + "\n".join("  " + subject for subject in check["unsent"]))
+    for issue in check["weeks"]:
+        text.append(f"The issue for the week of {issue} was closed. Its approval schedules nothing more, even if the issue "
+                    "is reopened. For another preview, if you have not asked for one yet, run this on the Mini:\n"
+                    f"{CLI} new-preview --week {issue.split(' · ')[0]}")
     if check["photos"]:
         text.append("Withdrawn, or changed in CompanyCam after you approved it:\n"
                     + "\n".join("  " + photo for photo in check["photos"]))
     if check["public"]:
-        text.append("The Mini made these posts with it and did not delete them. They may be public. Look on the platform, "
-                    "and take them down there:\n" + "\n".join("  " + line for line in check["public"]))
-    if posts := [w for w in calendar if w.urls or check["weeks"]]:
-        text.append(("Blotato still shows these posts" if check["weeks"] else
+        text.append("The Mini cannot tell what became of these posts with it. They may be public. Look on the platform, and "
+                    "take down there what you find:\n" + "\n".join("  " + line for line in check["public"]))
+    everything = check["weeks"] or check["unsent"]
+    if posts := [w for w in calendar if w.urls or everything]:
+        text.append(("Blotato still shows these posts" if everything else
                      "Blotato still shows these posts with a photo, and any of them may carry the withdrawn one")
-                    + ". The Mini did not delete them, and they go out unless you do:\n" + "\n".join(listed(data, posts)))
+                    + ". They go out unless you delete them:\n" + "\n".join(listed(data, posts, stuck)))
     text.append("The Mini can miss a post or a copy. Go by the calendar and the public profiles, not by this message."
-                + (" The Mini emails it once a day while the photo is withdrawn and any post with a photo waits."
+                + (" The Mini emails it once a day until every photo post that waited at the withdrawal is gone."
                    if check["photos"] else ""))
     return "\n\n".join(text)
 
@@ -170,23 +195,20 @@ def told(store, now):
     """The message went out."""
     data = store.data
     if data["check"]["photos"]:
-        data["mailed"][told_today(now)] = True
-    data["check"] = dict(deleted=[], weeks=[], photos=[], public=[])
+        data["mailed"][today(now, "photos")] = True
+    data["mailed"].pop(today(now, "look"), None)  # the next time Blotato does not answer is news
+    data["check"] = {part: [] for part in data["check"]}
     store.save()
 
 
-def told_today(now):
-    return f"{now.astimezone(CT).date()}/photos"
-
-
-def listed(data, posts):
-    """One line for each post: time, account, feed, whether it has a photo, first words."""
-    brands = data["settings"].get("places", {})
+def listed(data, posts, stuck=()):
+    """One line for each post: time, account, feed, whether it has a photo, first words. The account is the ID in
+    Blotato's own entry. It is shown as a brand only if Blotato itself reported that ID under the brand's name."""
     return [
         "  " + " · ".join([
-            clock_time(w.time) if w.time else "no time", BRANDS.get(brands.get(w.place)) or f"account {w.place}",
+            clock_time(w.time) if w.time else "no time", BRANDS.get(data["places"].get(w.place)) or f"account {w.place}",
             LABELS.get(w.platform, str(w.platform)), "photo" if w.urls else "no photo",
-            " ".join(w.text.split())[:60] or "no words"])
+            " ".join(w.text.split())[:60] or "no words"]) + " · COULD NOT DELETE" * (w.id in stuck)
         for w in sorted(posts, key=lambda w: w.time or "")
     ]
 
@@ -197,8 +219,14 @@ def find_photos(data, what, post=None, filed=()):
     Every preview keeps the photo it showed under each number, so a code and a number never change
     meaning. A number alone is accepted only while it has meant one photo in every preview there is.
     filed: the photos CompanyCam has under that job now, because one can be moved there after its approval.
+    "photo" and its number or file name needs no ledger: filed is then the photo itself, as it was found.
     """
     previews = data["previews"]
+    if what == "photo":
+        if filed:
+            return filed
+        raise Unclear(f"Photo “{post}” was not found, or CompanyCam did not answer. Use the number at the end of the "
+                      "photo's address in CompanyCam.")
     if post is None and what.isdecimal():
         known = [(p["photo"], p["project"]) for preview in previews for p in preview.get("photos", {}).values()]
         known += [(row["photo"], row["project"]) for row in data["posts"].values() if row.get("photo")]
@@ -207,19 +235,20 @@ def find_photos(data, what, post=None, filed=()):
             known += [(photo_ref(s), s.get("project_id")) for s in sources]
         if photos := {photo: job for photo, job in known if job == what or photo in filed}:
             return photos
-        raise Unclear(f"No photo is known from CompanyCam job {what}.")
+        raise Unclear(f"No photo is known from CompanyCam job {what}. {BY_ID}")
     code, number = (what.lower(), post.upper()) if post else (None, what.upper())
     hits = [(preview, preview["photos"][number]) for preview in previews if number in preview.get("photos", {})]
     photos = {shown["photo"]: shown["project"] for preview, shown in hits if code in (None, preview["code"])}
     if len(photos) == 1:
         return photos
     if not hits:
-        raise Unclear(f"No photo is known for “{number}”. Use a CompanyCam job number, or a preview's code and a post number.")
+        raise Unclear(f"No photo is known for “{number}”. Use a CompanyCam job number, or a preview's code and a post "
+                      f"number. {BY_ID}")
     raise Unclear("\n".join(
         [f"{number} is a different photo in each preview. Use one of these:" if code is None
          else f"The preview {code} has no photo at {number}. These previews do:"]
         + [f"  remove {preview['code']} {number}    week of {preview['week']} · {name(shown['photo'], shown['project'])}"
-           for preview, shown in hits[-8:]]
+           for preview, shown in hits[-8:]] + [BY_ID]
     ))
 
 
@@ -240,5 +269,5 @@ def remove(store, api, now, photos):
     data["withdrawn"].update({photo: dict(photo=photo, project=job) for photo, job in photos.items()})
     data["check"]["photos"] = sorted({*data["check"]["photos"], *(name(*photo) for photo in photos.items())})
     store.save()
-    sweep(store, api, now, lambda _: "ok", again=photos)
+    sweep(store, api, now, lambda _: "ok")
     store.save()

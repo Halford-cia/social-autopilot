@@ -30,14 +30,8 @@ class Issues:
             args.extend(["--paginate", "--slurp"])
         if body is not None:
             args.extend(["--method", method, "--input", "-"])
-        result = subprocess.run(
-            args,
-            input=json.dumps(body) if body is not None else None,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=90,
-        )
+        result = subprocess.run(args, input=json.dumps(body) if body is not None else None, text=True,
+                                capture_output=True, check=False, timeout=90)
         if result.returncode:
             raise RuntimeError("GitHub operation failed")
         return json.loads(result.stdout)
@@ -72,11 +66,7 @@ class Issues:
         found again: GitHub refuses the second write and the stored blob is compared instead."""
         endpoint = f"{self.base}/contents/{path}"
         try:
-            self.api(
-                endpoint,
-                {"message": "Add " + path, "content": base64.b64encode(data).decode()},
-                method="PUT",
-            )
+            self.api(endpoint, {"message": "Add " + path, "content": base64.b64encode(data).decode()}, method="PUT")
         except RuntimeError:
             if self.api(endpoint)["sha"] != blob_sha(data):
                 raise

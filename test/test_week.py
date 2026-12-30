@@ -234,6 +234,8 @@ class Approval(Mini):
 
         def post(api, path, body):
             answer = real(api, path, body)
+            if path == "/posts":  # and the calendar shows another time as well
+                self.web.schedules[f"schedule-{len(self.web.sent)}"]["scheduledAt"] = "2026-12-20T18:00:00Z"
             return answer if path != "/posts" else {"postSubmissionId": answer["postSubmissionId"]}
 
         with patch.object(Blotato, "post", post):

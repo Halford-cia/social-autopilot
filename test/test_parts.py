@@ -18,7 +18,7 @@ from social.editorial import CARDS, PATTERNS, material, validate_caption
 from social.issues import Issues
 from social.mail import send_email
 from social.planner import caption, identity, plan, render, verify_copy
-from social.runtime import State, check_destinations, validate_config
+from social.runtime import EXAMPLE, State, check_destinations, validate_config
 from social.sources import blob_sha, check, validate_sources
 from social.writing import write_week
 
@@ -203,7 +203,7 @@ class Setup(Case):
                 validate_config(cfg)
             self.assertEqual(str(caught.exception), told)
         with self.assertRaises(ValueError):
-            validate_config(cli.load_example())  # placeholders are not a config
+            validate_config(json.loads(EXAMPLE.read_text()))  # placeholders are not a config
 
     def test_a_destination_named_for_the_other_brand_is_left_out(self):
         cfg = config()
@@ -232,12 +232,6 @@ class Setup(Case):
             api.return_value.get.return_value = {"items": []}
             self.assertEqual(cli.main(), 0)
         self.assertEqual({c.args for c in api.return_value.get.call_args_list}, {("/schedules",)})
-
-    def test_demo_is_offline(self):
-        out = cli.demo(WEEK)
-        self.assertIn("Stay Eden", out)
-        self.assertIn("Acacia Roofing", out)
-        self.assertIn("mock", out.lower())
 
 
 class Captions(Case):
@@ -295,7 +289,7 @@ class Facts(Case):
     LIMIT = 400  # starts Node three times
 
     def test_acacia_marketing_facts_accept_every_caption_and_reject_banned_claims(self):
-        cfg = cli.load_example()
+        cfg = json.loads(EXAMPLE.read_text())
         if not Path(cfg["acaciaRepo"]).expanduser().is_dir():
             self.skipTest("Acacia facts checkout is not installed")
         rendered = set()

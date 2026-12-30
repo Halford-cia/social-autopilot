@@ -131,7 +131,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 media = api.upload(photo(day["photo"]["sha"]))
                 uploads[pixels] = media
                 # Never thrown away: a copy of the post can wait in the calendar long after its slot is reopened.
-                store.data["ties"][media] = dict(origin(source, media), slot=slot, due=day["time"])
+                store.data["ties"][media] = origin(source, media)
                 store.save()
             media = uploads[pixels]
             about = origin(source, media)

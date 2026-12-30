@@ -11,6 +11,7 @@ from urllib.parse import urlencode, urlsplit
 from PIL import Image, ImageOps
 
 from .api import RemoteError, request
+from .editorial import CARDS
 from .sources import blob_sha, git_bytes, refresh_repo
 
 FLAGS = (
@@ -371,6 +372,16 @@ def job_photos(key, project_id, fetch=request):
         if exc.status in (404, 410):
             return set()
         raise
+
+
+def one_photo(key, what, fetch=request):
+    """{photo: job} of the photo with this number in CompanyCam or this file name in the stays repository, or {}."""
+    if any(what == f"{card[0]}-{i}.webp" for card in CARDS["eden"] for i in range(1, 5)):
+        return {f"repo/public/images/{what}": None}
+    if not what.isascii() or not what.isdecimal():
+        return {}
+    photo = companycam(key, fetch)[0]("/photos/" + what)
+    return {photo_ref(dict(kind="companycam", id=photo["id"])): str(photo["project_id"])}
 
 
 def recheck_repo(source, repo):

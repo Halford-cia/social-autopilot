@@ -66,7 +66,7 @@ class Closed(Known):
             self.web.publish(i)
         told = self.close(MONDAY + timedelta(hours=3))
         self.assertEqual((self.web.schedules, self.deleted(told), len(self.mail)), ({}, [32], 1))
-        self.assertIn("The issue for the week of 2026-11-30 was closed", told[0])
+        self.assertIn(f"The issue for the week of 2026-11-30 · {self.code()} was closed", told[0])
         self.assertEqual(self.repo.closed, {1})
         for hours in (4, 30):
             self.assertEqual(self.told(MONDAY + timedelta(hours=hours)), [])
@@ -99,7 +99,8 @@ class Closed(Known):
         self.assertEqual(told[0].count(" CT · "), 1)
         self.assertIn("  Tue Dec 01, 12:15 PM CT · Stay Eden · Facebook Page · photo · ", told[0])
         self.assertEqual(self.told(), [])  # the same news is not repeated
-        self.assertEqual(self.deleted(self.told(at(1, 1))), [0])
+        next_day = self.told(at(1, 1))
+        self.assertEqual((self.deleted(next_day), f"{self.code()} was closed" in next_day[0]), ([0], True))
         self.web.fail.clear()
         self.assertEqual(self.deleted(self.told()), [1])
         self.assertEqual((self.web.schedules, self.repo.closed), ({}, {1}))
@@ -117,7 +118,7 @@ class Closed(Known):
 
     def test_blotato_is_down_while_the_week_is_closed(self):
         self.web.fail["GET", "/v2/schedules"] = 503
-        self.assertEqual(self.close(), ["Open Blotato's calendar and check both brands."])
+        self.assertEqual(self.close(), ["The Mini could not finish. Open Blotato's calendar and check both brands."])
         self.web.fail.clear()
         real, reads = self.web.blotato, []
 
@@ -521,9 +522,10 @@ class LostReply(Known):
         self.tick()
         self.tick()
         unknown = {k: r for k, r in self.data["posts"].items() if r["status"] == "uncertain"}
-        self.assertEqual(len(unknown), 2)
-        self.assertEqual(sorted("schedule" in r for r in unknown.values()), [False, True])
-        key = next(k for k, r in unknown.items() if "schedule" not in r)
+        self.assertEqual(len(unknown), 1)  # the other one is in the calendar, exactly as it was sent
+        self.assertEqual(str(self.mail).count("UNKNOWN: look for it"), 1)
+        self.assertNotIn("Not scheduled", str(self.mail))
+        key = next(iter(unknown))
         brand, _, platform = key.split("/")
         day = next(d for d in self.data["drafts"][f"{brand}/2026-11-30"]["batch"]["days"] if d["time"] == unknown[key]["due"])
         body = post_body(self.data["drafts"][f"{brand}/2026-11-30"]["batch"], day, platform,

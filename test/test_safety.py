@@ -249,7 +249,7 @@ class Withdrawn(CommandLine):
         self.now = MONDAY
         self.web.fail = {("GET", "/v2/schedules"): 503}
         code, text = self.cli("remove", self.code(), "A4")
-        self.assertEqual((code, text.split("\n")[1:]), (1, ["Open Blotato's calendar and check both brands."]))
+        self.assertEqual((code, text.split("\n")[1:]), (1, ["The Mini could not finish. Open Blotato's calendar and check both brands."]))
         self.web.fail = {("DELETE", "/v2/schedules"): 503}
         text = self.cli("remove", self.code(), "A4")[1]
         self.assertIn("Deleted 0 posts.", text)
@@ -611,16 +611,15 @@ class PartlySent(CommandLine):
         real, lost = Blotato.post, []
 
         def post(api, path, body):
-            answer = real(api, path, body)
             brand = body.get("post", {}).get("accountId", "").split("-")[0]
             if path == "/posts" and brand not in lost:
                 lost.append(brand)
                 raise RemoteError()
-            return answer
+            return real(api, path, body)
 
         with patch.object(Blotato, "post", post):
             self.tick()
-        self.assertEqual(len(self.web.sent), 2)
+        self.assertEqual(len(self.web.sent), 0)
         self.cli("new-preview")
         self.tick()
         body = self.repo.bodies[2]
@@ -629,7 +628,7 @@ class PartlySent(CommandLine):
         self.assertIn("- E1 · Mon Nov 30, 07:30 PM CT · Instagram · UNKNOWN", body)
         self.comment("/approve " + self.code(1), issue=2)
         self.tick()
-        self.assertEqual(len(self.web.schedules), 35)
+        self.assertEqual(len(self.web.schedules), 33)
         for mail, brand, count in zip(self.mail[-2:], ("Stay Eden", "Acacia Roofing"), (13, 20), strict=True):
             self.assertEqual(mail[1], f"{brand} · week of 2026-11-30 was handed to Blotato")
             self.assertIn(f"{brand}: {count} posts", mail[2])

@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import suppress
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -9,67 +10,17 @@ from urllib.parse import quote
 from .api import Blotato, MissingKey, RemoteError, secret
 from .claude import Claude
 from .issues import Issues
-from .media import job_photos
-from .planner import BRANDS, CT, FEEDS, LABELS, place, plan, render
+from .media import job_photos, one_photo
+from .planner import BRANDS, CT, FEEDS, LABELS, place
 from .runtime import Cycle, State, check_destinations, read_settings, request_preview, start_clean
-from .sweep import CLI, LOOK, Unclear, find_photos, listed, message, name, remove, told, waiting
-from .writing import write_week
+from .sweep import CLI, LOOK, UNFINISHED, Unclear, find_photos, listed, message, name, remove, told, waiting
 
-ROOT = Path(__file__).resolve().parents[1]
 DATA = Path.home() / "Library/Application Support/social-autopilot"
 CONFIG = DATA / "config.json"
 
 
 def now():
     return datetime.now(CT)
-
-
-def load_example():
-    return json.loads((ROOT / "config.example.json").read_text())
-
-
-class DemoWriter:
-    """Simulated Claude output, used only by the demo and offline tests."""
-
-    def generate(self, model, system, prompt, max_tokens):
-        brief = json.loads(prompt)
-        captions = []
-        for i, day in enumerate(brief["days"]):
-            terms = day["topics"]
-            pattern = brief["patterns"][i % len(brief["patterns"])]
-            hook = pattern.format(a=terms[0], b=terms[-1])
-            parts = (hook, day["fact"]) if i % 2 == 0 else (day["fact"], hook)
-            captions.append(" ".join(parts))
-        return json.dumps(captions)
-
-
-DEMO_DESTINATIONS = {
-    "eden": {"instagram": "@fixture_stay_eden", "facebook": "Stay Eden (fixture Page)"},
-    "acacia": {
-        "instagram": "@fixture_acacia_roofing",
-        "facebook": "Acacia Roofing (fixture Page)",
-        "googlebusiness": "Acacia Roofing (fixture location)",
-    },
-}
-
-
-def demo(start):
-    batches = []
-    targets = load_example()["brands"]
-    for brand in BRANDS:
-        numbers = iter(range(1, 8))
-        batches.append(
-            plan(
-                brand,
-                start,
-                lambda _, brand=brand, numbers=numbers: dict(
-                    sha="0" * 64, link=f"https://example.invalid/mock-{brand}-{next(numbers)}.jpg", source={}
-                ),
-                {p: dict(targets[brand]["targets"][p], name=n) for p, n in DEMO_DESTINATIONS[brand].items()},
-                compose=lambda b, w, cards: write_week(b, w, cards, DemoWriter()),
-            )
-        )
-    return "# Mock week · offline preview\n\nEvery photo and account here is a fixture.\n\n" + render(batches)
 
 
 def accounts():
@@ -108,7 +59,7 @@ def yes(question):
 def show(store, api):
     """Print the same message the timer emails, from the calendar as it is now."""
     text = message(store, api)
-    print(text or LOOK + ".")
+    print(text or UNFINISHED)
     if text:
         told(store, now())
     return 0 if text else 1
@@ -117,6 +68,9 @@ def show(store, api):
 def remove_photo(what, post, api):
     """Name the photos, ask once, then do it. It needs the ledger and the Blotato key, and no settings."""
     ledger, filed, unsure = DATA / "ledger", set(), False
+    if what == "photo":
+        with suppress(Exception):  # then it is not found, and the answer below says so
+            filed = one_photo(secret("COMPANYCAM_API_KEY"), post or "")
     if post is None and what.isascii() and what.isdecimal():
         try:
             filed = job_photos(secret("COMPANYCAM_API_KEY"), what)
@@ -139,7 +93,7 @@ def remove_photo(what, post, api):
         try:
             remove(store, api, now(), photos)
         except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on, and the message below says to look
-            print(LOOK + ".")
+            print(UNFINISHED)
             return 1
         return show(store, api) or int(unsure)
 
@@ -150,9 +104,9 @@ def new_preview(week):
             print(f"NOT DONE: the Mini's records are from a backup. Start a clean week first:\n{CLI} start-clean")
             return 1
         week = request_preview(store, now().date(), week and week.isoformat())
-    print(f"The preview for the week of {week} is replaced. The new one comes by email after the next cycle. If "
-          "the Mini is paused, resume it first. Until then the old issue stays open: closing it still stops the "
-          "week." if week else "There is no preview of a coming week to replace.")
+    print(f"A new preview for the week of {week} was asked for. After the next cycle an email brings it, or says that nothing "
+          "is left to approve. If the Mini is paused, resume it first. Until then the old issue stays open: closing it still "
+          "stops the week." if week else "There is no preview of a coming week to replace.")
     return 0 if week else 1
 
 
@@ -161,8 +115,10 @@ def clean_week(api):
         with State(DATA / "ledger") as store:
             lines = listed(store.data, waiting(api))
     except (RemoteError, MissingKey):
-        lines = []
-    print("\n".join([f"{LOOK}: https://my.blotato.com", *lines]))
+        print(f"NOT DONE: nothing was changed. Blotato did not answer, so the posts that wait there cannot be shown. {LOOK}, "
+              "and run this again later.")
+        return 1
+    print("\n".join([f"{LOOK}: https://my.blotato.com", f"Waiting there now: {len(lines)}", *lines]))
     print("Every post there still goes out. The Mini may not know it, so it may not be able to delete it later: delete now "
           "what must not go out. If you took out photos since the backup, run `remove` for them again after this.")
     if not yes("Start clean? Earlier previews can then approve nothing more, and their weeks are never offered again."):
@@ -203,8 +159,6 @@ def main():
 def arguments():
     parser = argparse.ArgumentParser(description="Weekly social drafts for Blotato")
     subs = parser.add_subparsers(dest="command", required=True)
-    demo_cmd = subs.add_parser("demo", help="render a preview, offline")
-    demo_cmd.add_argument("--week", type=date.fromisoformat, default=date(2026, 11, 30))
     for name, text in [
         ("tick", "run one cycle"),
         ("sweep", "check the permission of the Mini's waiting photos now"),
@@ -214,17 +168,14 @@ def arguments():
     subs.add_parser("accounts", help="read connected destination IDs for setup")
     subs.add_parser("start-clean", help="after a restored backup: start again with a clean week")
     out = subs.add_parser("remove", help="delete a photo's posts from Blotato's calendar now")
-    out.add_argument("what", help="a CompanyCam job number, or the code of a preview")
-    out.add_argument("post", nargs="?", help="with a code: the post number in that preview (A4, E2)")
+    out.add_argument("what", help="a CompanyCam job number, the code of a preview, or the word photo")
+    out.add_argument("post", nargs="?", help="with a code: the post number (A4, E2). With photo: its CompanyCam number")
     again = subs.add_parser("new-preview", help="replace a week's preview with a new one")
     again.add_argument("--week", type=date.fromisoformat, help="the Monday of the week (default: the latest)")
     return parser.parse_args()
 
 
 def run(args):
-    if args.command == "demo":
-        print(demo(args.week))
-        return 0
     if args.command == "accounts":
         accounts()
         return 0
@@ -253,7 +204,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        print(
-            f"Cycle unavailable ({type(exc).__name__}). Check setup and the local ledger.", file=sys.stderr
-        )
+        print(f"Cycle unavailable ({type(exc).__name__}). Check setup and the local ledger.", file=sys.stderr)
         sys.exit(1)

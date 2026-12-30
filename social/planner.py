@@ -29,6 +29,10 @@ def named(slot):
     return f"{BRANDS[brand]} {PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
 
 
+def slots(brand, start):
+    return [datetime.combine(start + timedelta(days=i), time(*TIMES[brand][i]), CT) for i in range(7)]
+
+
 def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, platform: False):
     """Seven days for one brand. `media(card source)` returns {"sha", "link", "source"} for a cleared
     photo kept on the Mini, or None. Only destinations Blotato verified are listed. `taken` leaves out
@@ -40,9 +44,8 @@ def plan(brand, start, media, destinations, *, compose=None, taken=lambda when, 
     if len(texts) != 7:
         raise ValueError("Expected seven captions")
     days = []
-    for i, (card, text) in enumerate(zip(cards, texts, strict=True)):
+    for i, (card, text, when) in enumerate(zip(cards, texts, slots(brand, start), strict=True)):
         validate_caption(brand, card, text)
-        when = datetime.combine(start + timedelta(days=i), time(*TIMES[brand][i]), CT)
         feeds = [p for p in FEEDS[brand] if p in destinations and not taken(when, p)]
         photo = media(CARDS[brand][card][0]) if feeds else None
         days.append(
@@ -97,7 +100,7 @@ def identity(batches):
 def destination_line(batch, platform):
     shown = batch["destinations"].get(platform)
     if not shown:
-        return f"- {LABELS[platform]}: not verified in Blotato, so nothing is posted there this week"
+        return f"- {LABELS[platform]}: not verified in Blotato, so this approval posts nothing there"
     ref = {"facebook": ("Page ID", "pageId"), "googlebusiness": ("location", "locationId")}.get(platform)
     return f"- {LABELS[platform]}: “{shown['name']}”" + (f" ({ref[0]} `{shown[ref[1]]}`)" if ref else "")
 

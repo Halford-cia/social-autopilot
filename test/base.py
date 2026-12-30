@@ -18,9 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from social import runtime
 from social.api import Blotato
-from social.cli import DemoWriter, load_example
 from social.planner import CT
-from social.runtime import Cycle, State
+from social.runtime import EXAMPLE, Cycle, State
 
 HANK = 123
 JPEG = b"\xff\xd8\xff mock screened pixels "
@@ -59,7 +58,7 @@ class Case(unittest.TestCase):
 
 
 def config():
-    cfg = load_example()
+    cfg = json.loads(EXAMPLE.read_text())
     cfg.update(approverId=HANK, operationsRepo="owner/ops", notificationEmail="operator@example.invalid")
     cfg["brands"]["acacia"]["photoPermissionTag"] = "Photo OK"
     for brand, block in cfg["brands"].items():
@@ -67,6 +66,21 @@ def config():
             for field in dest:
                 dest[field] = f"{brand} {platform}" if field == "name" else f"{brand}-{platform}-{field}"
     return cfg
+
+
+class DemoWriter:
+    """Simulated Claude output, with the reviewed wording."""
+
+    def generate(self, model, system, prompt, max_tokens):
+        brief = json.loads(prompt)
+        captions = []
+        for i, day in enumerate(brief["days"]):
+            terms = day["topics"]
+            pattern = brief["patterns"][i % len(brief["patterns"])]
+            hook = pattern.format(a=terms[0], b=terms[-1])
+            parts = (hook, day["fact"]) if i % 2 == 0 else (day["fact"], hook)
+            captions.append(" ".join(parts))
+        return json.dumps(captions)
 
 
 class Web:

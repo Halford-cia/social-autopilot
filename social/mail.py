@@ -18,9 +18,7 @@ if (!msg.send()) throw Error('Mail did not accept the notification');
 
 
 def valid_address(recipient):
-    return isinstance(recipient, str) and recipient.count("@") == 1 and not any(
-        c.isspace() or c in "<>,;" for c in recipient
-    )
+    return isinstance(recipient, str) and recipient.count("@") == 1 and not any(c.isspace() or c in "<>,;" for c in recipient)
 
 
 def send_email(recipient, subject, body):
@@ -33,19 +31,29 @@ def send_email(recipient, subject, body):
     )
 
 
-def queue_email(store, subject, body, *, once=None):
-    """Keep an operational email in the ledger until Mail takes it. `once`: never queue this key again."""
+def queue_email(store, subject, body, *, once=None, daily=False, only=None):
+    """Keep an operational email in the ledger until Mail takes it. `once`: never queue this key again.
+    daily: about a state that can end. only: (a preview's code, the states of it in which the email is still true)."""
     if once is not None:
         if once in store.data["mailed"]:
             return
         store.data["mailed"][once] = True
-    store.data["outbox"].append({"subject": subject, "body": body})
+    store.data["outbox"].append(dict(subject=subject, body=body, once=once, daily=daily, only=only))
     store.save()
 
 
+def forget_daily(store):
+    """At the start of a cycle: a daily email that Mail never took is written again by this cycle, if it is still true."""
+    for note in [n for n in store.data["outbox"] if n["daily"]]:
+        store.data["mailed"].pop(note["once"], None)
+        store.data["outbox"].remove(note)
+
+
 def flush(store, recipient):
+    states = {preview["code"]: preview["state"] for preview in store.data["previews"]}
     while store.data["outbox"]:
         note = store.data["outbox"][0]
-        send_email(recipient, note["subject"], note["body"])
+        if not note["only"] or states.get(note["only"][0]) in note["only"][1]:
+            send_email(recipient, note["subject"], note["body"])
         store.data["outbox"].pop(0)
         store.save()

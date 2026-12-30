@@ -7,7 +7,9 @@ from unittest.mock import patch
 from base import SUNDAY
 from test_known import MONDAY, Known, at
 
-SHORT = "Open Blotato's calendar and check both brands."
+from social import runtime
+
+SHORT = "The Mini could not finish. Open Blotato's calendar and check both brands."
 NEVER = ("confirm", "nothing was", "empty", "no post", "cancelled", "nothing else")
 
 
@@ -73,12 +75,23 @@ class Withdrawal(Look):
         self.assertEqual(self.told(at(3, 1)), [])
         self.assertEqual(self.data["withdrawn"], {})
 
-    def test_it_stops_while_no_post_with_a_photo_waits_and_goes_on_after(self):
+    def test_it_ends_once_every_post_that_waited_at_the_withdrawal_is_gone(self):
         self.told(MONDAY)
-        self.hank_deletes(*(i for i in list(self.web.schedules) if i != "office"))
-        self.assertEqual(self.told(at(1, 1)), [])
-        self.by_hand("later", "2026-12-04T16:00:00Z", self.OTHER)
-        self.assertIn("By hand: later", self.told(at(1, 2))[0])
+        self.by_hand("later", "2026-12-20T16:00:00Z", "https://storage.example.invalid/new.jpg")
+        self.hank_deletes(*(i for i in list(self.web.schedules) if i not in ("office", "later", "same photo")))
+        self.assertIn("By hand: same photo", self.told(at(1, 1))[0])
+        self.hank_deletes("same photo")
+        for day in (2, 3):
+            self.assertEqual(self.told(at(day, 1)), [])
+        self.assertEqual(self.data["withdrawn"], {})
+
+    def test_a_photo_removed_while_blotato_was_down_is_reminded_of_too(self):
+        self.now = MONDAY
+        self.web.fail["GET", "/v2/schedules"] = 503
+        self.assertEqual(self.cli("remove", "702"), (1, "CompanyCam photo 102 from job 702\n" + SHORT))
+        self.web.fail.clear()
+        self.assertEqual(self.deleted(self.told()), [3])
+        self.assertIn("By hand: same photo", self.told(at(1, 1))[0])
 
     def test_a_closing_and_a_withdrawal_in_one_check_make_one_message(self):
         told = self.close(MONDAY)
@@ -151,6 +164,8 @@ class AtTheMoment(Look):
 
 
 class Restored(Look):
+    code_before = "000000000000"
+
     def restore(self, backup):
         (self.root / "state.json").write_text(backup)
         self.mail.clear()
@@ -241,15 +256,258 @@ class Restored(Look):
         self.tick()
         self.assertEqual((self.data["restored"], self.data["previews"]), (True, []))
         self.fresh()
+        self.hank_deletes()
         self.tick()
         self.assertEqual((self.data["restored"], len(self.data["previews"])), (False, 1))
 
-    def test_blotato_need_not_answer_to_start_clean(self):
+    def test_start_clean_must_have_shown_every_waiting_post(self):
+        """C387: a failed read looked like an empty calendar, and the restart was accepted."""
         self.before_approval()
         self.web.fail["GET", "/v2/schedules"] = 503
+        code, text = self.cli("start-clean", answers=())
+        self.assertEqual((code, self.data["restored"]), (1, True))
+        self.assertIn("NOT DONE: nothing was changed. Blotato did not answer", text)
+        self.web.fail.clear()
         code, text = self.cli("start-clean")
-        self.assertEqual((code, self.data["restored"]), (0, False))
-        self.assertIn("Open Blotato's calendar and check both brands", text)
+        self.assertEqual((code, text.count(" CT · "), "Waiting there now: 35" in text), (0, 35, True))
+
+    def test_a_removed_photo_can_be_taken_out_again_by_its_own_number(self):
+        """C387: neither the old code nor the job was known after the restore, and the photo was offered again."""
+        self.approved()
+        backup = json.dumps(self.data | {"previews": [], "drafts": {}, "posts": {}, "ties": {}, "save": "older"})
+        self.restore(backup)
+        self.now = MONDAY
+        self.assertEqual(self.cli("start-clean")[0], 0)
+        for args in ((self.code_before, "A2"), ("702",)):
+            code, text = self.cli("remove", *args, answers=())
+            self.assertEqual((code, "remove photo 12345" in text), (1, True))
+        for wrong in ("999", "x", "a/../b"):
+            code, text = self.cli("remove", "photo", wrong, answers=())
+            self.assertEqual((code, "was not found" in text), (1, True))
+        self.assertEqual(self.cli("remove", "photo", answers=())[0], 1)
+        code, text = self.cli("remove", "photo", "102")
+        self.assertEqual((code, self.data["removed"]), (0, ["companycam/102"]))
+        self.assertIn("CompanyCam photo 102 from job 702", text)
+        self.assertEqual(self.cli("remove", "photo", "serenity-2.webp")[0], 0)
+        self.hank_deletes()
+        self.tick(at(6, 9))
+        shown = {p["photo"] for p in self.data["previews"][0]["photos"].values()}
+        self.assertEqual(len(shown), 14 - 1)  # one Acacia photo fewer, and another view of the Stay Eden room
+        self.assertFalse(shown & {"companycam/102", "repo/public/images/serenity-2.webp"})
+
+
+class NeverTwice(Look):
+    """C387: a week approved early was offered again after a restore, and all 35 posts went out twice."""
+
+    def paused_then_restored(self):
+        """Paused over Sunday and Monday, so on Tuesday the Mini offers the week after. Then Saturday's backup is back."""
+        self.approved()
+        self.advance(at(5, 9))
+        backup = json.dumps(self.data)
+        self.advance(at(8, 8))
+        self.assertEqual(self.data["previews"][-1]["week"], "2026-12-14")
+        self.comment("/approve " + self.code(1), issue=2)
+        self.advance(at(8, 9))
+        self.assertEqual(len(self.web.schedules), 35)
+        (self.root / "state.json").write_text(backup)
+        self.now = at(10, 9)
+        self.assertEqual(self.cli("start-clean")[0], 0)
+        self.mail.clear()
+
+    def test_a_week_with_unknown_posts_at_its_times_is_not_offered(self):
+        self.paused_then_restored()
+        for hour in (8, 9, 19):
+            self.assertTrue(self.advance(at(13, hour)))
+        self.assertEqual((len(self.repo.titles), len(self.web.schedules)), (2, 35))
+        told = [m[2] for m in self.mail if m[1].endswith(" · the week of 2026-12-14 is not offered")]
+        self.assertEqual((len(told), len(self.mail)), (2, 2))  # one per brand, once a day
+        self.advance(at(20, 23))
+        self.assertEqual(len(self.web.listed), 70)
+        self.assertEqual(len({(p["account"]["id"], p["postTime"]) for p in self.web.listed}), 70)
+
+    def test_one_post_is_enough_and_without_it_the_week_is_offered(self):
+        self.paused_then_restored()
+        keep = next(i for i, s in self.web.schedules.items() if s["draft"]["accountId"].startswith("acacia-google"))
+        self.hank_deletes(*(i for i in list(self.web.schedules) if i != keep))
+        self.advance(at(13, 9))
+        self.assertEqual(len(self.repo.titles), 2)
+        self.advance(at(13, 18))  # Stay Eden has none there, so it does not wait for ever
+        self.assertEqual(self.data["previews"][-1]["brands"], ["eden"])
+        self.hank_deletes(keep)
+        self.advance(at(13, 19))
+        self.assertEqual(self.data["previews"][-1]["brands"], ["eden", "acacia"])
+
+    def test_a_post_at_another_time_or_on_another_account_does_not_matter(self):
+        self.by_hand("own", "2026-12-02T18:00:00Z")
+        self.web.schedules["elsewhere"] = json.loads(json.dumps(self.web.schedules["own"]))
+        self.web.schedules["elsewhere"].update(scheduledAt="2026-12-01T18:15:00Z")
+        self.web.schedules["elsewhere"]["draft"]["target"]["pageId"] = "another page"
+        self.approved()
+        self.assertEqual(len(self.web.sent), 35)
+
+
+class AtOnce(Look):
+    """C387: a second closing on one day failed for hours, and Hank heard nothing."""
+
+    def second_closing(self, *fail):
+        self.tick()
+        self.assertEqual(self.deleted(self.close(SUNDAY + timedelta(hours=1))), [0])
+        self.assertEqual(self.cli("new-preview")[0], 0)
+        self.tick(SUNDAY + timedelta(hours=2))
+        self.comment("/approve " + self.code(1), issue=2)
+        self.tick(SUNDAY + timedelta(hours=3))
+        self.web.fail[fail] = 503
+        return self.close(SUNDAY + timedelta(hours=4), 2)
+
+    def test_a_second_closing_whose_deletes_are_refused(self):
+        told = self.second_closing("DELETE", "/v2/schedules/")
+        self.assertEqual((self.deleted(told), told[0].count("COULD NOT DELETE")), ([0], 35))
+        self.assertIn("Blotato did not delete 35, marked below", told[0])
+        self.assertIn(f"{self.code(1)} was closed", told[0])
+        self.assertNotIn(self.code(0), told[0])
+        self.assertEqual(self.told(SUNDAY + timedelta(hours=5)), [])
+        self.web.fail.clear()
+        self.assertEqual(self.deleted(self.told()), [35])
+
+    def test_a_second_closing_while_the_calendar_cannot_be_read(self):
+        self.assertEqual(self.second_closing("GET", "/v2/schedules"), [SHORT])
+        self.web.fail.clear()
+        self.assertEqual(self.deleted(self.told()), [35])
+
+    def test_two_closings_on_one_day_both_while_the_calendar_cannot_be_read(self):
+        self.tick()
+        for hours, issue in ((1, 1), (5, 2)):
+            self.web.fail["GET", "/v2/schedules"] = 503
+            self.assertEqual(self.close(SUNDAY + timedelta(hours=hours), issue), [SHORT])
+            self.assertEqual(self.told(), [])
+            self.web.fail.clear()
+            self.assertEqual(len(self.told()), 1)
+            if issue == 1:
+                self.cli("new-preview")
+                self.tick()
+
+    def test_the_same_photo_withdrawn_twice_on_one_day(self):
+        self.approved()
+        copy = json.loads(json.dumps(self.web.schedules[self.one("acacia/2026-12-03/facebook")]))
+        self.web.labels["704"] = []
+        self.assertEqual(self.deleted(self.told(MONDAY)), [3])
+        self.web.labels["704"] = ["Photo OK"]
+        self.web.schedules["copy"] = dict(copy, sid="copy")
+        self.assertEqual(self.told(MONDAY + timedelta(hours=1)), [])
+        self.web.labels["704"] = []
+        self.web.fail["DELETE", "/v2/schedules/copy"] = 503
+        told = self.told(MONDAY + timedelta(hours=2))
+        self.assertEqual((len(told), told[0].count("COULD NOT DELETE")), (1, 1))
+        self.assertIn("CompanyCam photo 104 from job 704", told[0])
+
+    def test_a_second_withdrawal_and_a_second_outage_on_one_day(self):
+        self.approved()
+        self.tick(MONDAY)
+        for hours, job in ((1, "704"), (3, "705")):
+            self.web.labels[job] = []
+            self.web.fail["DELETE", "/v2/schedules/"] = 503
+            told = self.told(MONDAY + timedelta(hours=hours))
+            self.assertEqual((self.deleted(told), told[0].count("COULD NOT DELETE")), ([0], 3))
+            self.web.fail.clear()
+            self.assertEqual(self.deleted(self.told()), [3])
+        for hours in (5, 7):
+            self.web.fail["GET", "/v2/schedules"] = 503
+            self.told(MONDAY + timedelta(hours=hours))
+            self.assertIn("permission sweep needs attention", str(self.subjects()))
+            self.web.fail.clear()
+            self.assertTrue(self.tick())
+
+
+class StillTrue(Look):
+    """C387: emails that waited for Mail said things that were no longer so."""
+
+    def unsent(self, now=None):
+        with patch("social.mail.send_email", side_effect=OSError), self.assertRaises(OSError):
+            self.tick(now)
+        with runtime.State(self.root) as store:
+            self.data = store.data
+
+    def test_a_closed_preview_is_not_called_ready(self):
+        self.unsent()
+        self.close()
+        self.assertEqual(len(self.mail), 1)
+
+    def test_a_refused_comment_is_not_reported_after_the_approval(self):
+        self.tick()
+        self.comment("/approve " + self.code() + " drop A3 E5-fb")
+        self.unsent()
+        self.mail.clear()
+        self.comment("/approve " + self.code())
+        self.tick()
+        self.assertEqual([s.split(" · ")[1] for s in self.subjects()], ["week of 2026-11-30 was handed to Blotato"] * 2)
+
+    def test_the_restore_notice_ends_with_start_clean(self):
+        self.approved()
+        runtime.MARK.unlink()
+        self.unsent()
+        self.assertEqual(self.cli("start-clean")[0], 0)
+        self.mail.clear()
+        self.tick()
+        self.assertEqual(self.mail, [])
+
+    def test_a_problem_that_lasts_is_still_told_after_a_mail_outage(self):
+        self.approved()
+        runtime.MARK.unlink()
+        self.unsent()
+        self.mail.clear()
+        self.tick()
+        self.tick()
+        self.assertEqual(["backup" in s for s in self.subjects()], [True])
+
+    def test_an_unchecked_photo_that_is_answered_later(self):
+        self.approved()
+        self.now = MONDAY
+        self.web.fail["GET", "/v2/projects/702"] = 503
+        self.assertEqual(self.cli("sweep")[0], 1)
+        self.web.fail.clear()
+        self.web.labels["702"] = []
+        self.assertEqual(self.deleted(self.told()), [3])
+        self.assertEqual(len(self.mail), 1)
+
+    def test_a_late_message_names_the_issue_and_promises_nothing_about_the_week(self):
+        self.tick()
+        self.repo.by_hank.add(1)
+        self.unsent()
+        self.cli("new-preview")
+        self.unsent()
+        self.comment("/approve " + self.code(1), issue=2)
+        told = self.told(SUNDAY + timedelta(hours=5))
+        self.assertEqual(told[0].count(" CT · "), 35)
+        self.assertIn(f"{self.code(0)} was closed. Its approval schedules nothing more", told[0])
+        self.assertNotIn("Nothing more of that week", told[0])
+
+    def test_emails_of_an_older_version_are_dropped_and_a_fresh_list_comes(self):
+        self.approved()
+        self.data["outbox"] = [dict(subject="old", body="Nothing was waiting in Blotato.")]
+        del self.data["check"]["unsent"], self.data["check"]["refused"]
+        self.save()
+        told = self.told(MONDAY)
+        self.assertEqual((len(self.mail), told[0].count(" CT · ")), (1, 35))
+        self.assertIn("not sent, because they may be out of date:\n  old", told[0])
+        self.assertNotIn("Nothing was waiting", str(self.mail))
+        self.assertEqual(self.told(), [])
+
+
+class RealAccount(Look):
+    def test_the_list_never_takes_a_brand_from_the_settings(self):
+        """C387: with the two Page IDs swapped, Acacia's waiting photo was listed under Stay Eden."""
+        self.approved()
+        self.by_hand("second upload", "2026-12-03T16:00:00Z", "https://storage.example.invalid/second.jpg")
+        eden, acacia = (self.cfg["brands"][b]["targets"]["facebook"] for b in ("eden", "acacia"))
+        self.web.cfg = json.loads(json.dumps(self.cfg))
+        eden["pageId"], acacia["pageId"] = acacia["pageId"], eden["pageId"]
+        self.web.labels["702"] = []
+        line = "Acacia Roofing · Facebook Page · photo · By hand: second upload"
+        self.assertIn(line, self.told(MONDAY)[0])
+        self.assertIn(line, self.cli("remove", "702")[1])
+        self.data["places"] = {}
+        self.save()
+        self.assertIn("account acacia-facebook-pageId · Facebook Page · photo · By hand: second upload", self.cli("sweep")[1])
 
 
 class RightIssue(Look):

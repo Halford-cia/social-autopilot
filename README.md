@@ -20,7 +20,8 @@ Run these on the Mini, in `~/social/social-autopilot`. Each starts with `.venv/b
 | --- | --- |
 | `remove 12345` | Takes out every photo the Mini knows from CompanyCam job 12345, also one that was moved there later: names the photos, asks once, deletes the posts it knows from Blotato's calendar, lists every photo post that is left, and never uses the photos again |
 | `remove 1a2b3c4d5e6f A4` | The same for one photo: the one at A4 in the preview with that code |
-| `new-preview` | Replaces a week's preview with a new one under a new code |
+| `remove photo 12345` | The same for one photo by its own number in CompanyCam, also when the Mini has no record of it |
+| `new-preview` | Asks for a new preview of a week, under a new code |
 | `sweep` | Checks the permission of the Mini's waiting Acacia photos once, now, and lists every photo post that is left |
 | `start-clean` | Only after [a restored backup](#restore-the-ledger-from-a-backup): starts again with a clean week |
 | `check-accounts` | Checks the account IDs and names in `config.json` against Blotato. It changes nothing |
@@ -32,14 +33,15 @@ If a command says **NOT DONE** or **NOT CHECKED**, it did not work completely. T
 
 **The Mini never tells you that a calendar is clear or that a photo is gone.** It cannot know: you can make, copy and move posts in Blotato, and a copy can carry the same photo under another address.
 
-After you close a week, or when a photo is withdrawn, it deletes the posts it can find and sends one message for both brands: **Deleted N posts. Now open Blotato's calendar and check both brands.** The message is made from a fresh look at the moment it is sent. It lists every post Blotato still shows, whoever made it: time, account, feed, photo or no photo, and the first words. Delete there what must not go out.
+After you close a week, or when a photo is withdrawn, it deletes the posts it can find and sends one message for both brands: **Deleted N posts. Now open Blotato's calendar and check both brands.** The message is made from a fresh look at the moment it is sent. It lists every post Blotato still shows, whoever made it: time, account, feed, photo or no photo, and the first words. The account comes from Blotato's own entry, never from `config.json`: it is a brand's name only if Blotato itself reported that account under that name, and otherwise the account's ID. Delete there what must not go out.
 
 - After a closing it lists all posts, also those of other weeks. For a withdrawn photo it lists every post with a photo, because any of them may carry it.
-- If Blotato cannot be read, the message says only **Open Blotato's calendar and check both brands.** The list follows when it can be read again.
-- For a withdrawn photo the message comes again once a day, as long as the photo is withdrawn and any post with a photo waits. It ends when the job has its label back and the photo is unchanged. A photo you took out with `remove` stays withdrawn.
-- If Blotato refuses to delete a post, the Mini tries again every 15 minutes. The post is on the list meanwhile.
+- If Blotato cannot be read, the message says only **The Mini could not finish. Open Blotato's calendar and check both brands.** The list follows when it can be read again.
+- If Blotato does not delete a post, the message comes at once and marks it **COULD NOT DELETE**. The Mini tries again every 15 minutes and sends another message when it worked. Do not wait for that if the post must not go out.
+- For a withdrawn photo the message comes again once a day, until every photo post that waited at the time of the withdrawal is gone, or the job has its label back and the photo is unchanged. A photo you took out with `remove` is never used again.
+- An email that Mail could not send is checked again before it goes out later. If it is no longer true, it is dropped. After an update of this tool, waiting emails of the older version are dropped and named, and a fresh list comes instead.
 
-Posts you make by hand in Blotato do not stop the Mini, and it leaves them alone unless they carry the address of a withdrawn photo.
+Posts you make by hand in Blotato do not pause the Mini, and it leaves them alone unless they carry the address of a withdrawn photo. There is one exception, so that nothing goes out twice: **if a post the Mini has no record of waits on a brand's account at exactly one of the times of a new week, that brand gets no preview of the week.** An email says so. Move or delete the post by Monday, and the preview comes.
 
 ## Approve a week
 
@@ -104,9 +106,11 @@ When a customer agrees, the office adds **Photo OK** to the job in CompanyCam as
 1. Remove the **Photo OK** label from the job in CompanyCam. The Mini deletes the job's waiting posts at its next cycle.
 2. If it cannot wait, run `.venv/bin/python -m social.cli remove 12345` with the job number. That number is at the end of the job's address in CompanyCam's web app. The command names the photos and asks once.
 3. **Open Blotato's calendar and look at every post with a photo, for both brands.** The message lists them. Delete each one that shows this customer's home, also one you made yourself.
-4. Take down posts that are already public yourself, on the platform. The Mini cannot. The message names the posts it made with the photo and did not delete. Look through the profiles too, because it does not name copies.
+4. Take down posts that are already public yourself, on the platform. The Mini cannot. The message names the posts that may be public, as far as the Mini knows. Look through the profiles too, because it does not name copies.
 
 To take out one photo, use the code of the preview it was in, and its number there: `remove 1a2b3c4d5e6f A4`. The code is at the end of the preview's title and in the email that says the week was handed to Blotato. It keeps its meaning after a new preview, although it can no longer approve anything. The same number can be another photo in another preview, so `remove A4` alone is refused as soon as it could mean two photos, and the choices are listed. Stay Eden photos work the same way (`remove 1a2b3c4d5e6f E2`).
+
+If the Mini says that it knows no photo, for example after a restored backup, use the photo's own number: `remove photo 12345`. It is at the end of the photo's address in CompanyCam, and in every email about the photo. For a Stay Eden photo use the file name from the email, such as `remove photo serenity-2.webp`.
 
 By job number, `remove` finds the photos that were approved under that job and those filed there now. If CompanyCam does not answer, it says so and takes out the ones it knows.
 
@@ -311,11 +315,11 @@ An older ledger does not know the posts made after the backup. The Mini notices 
 
 1. Pause with `launchctl disable` and `launchctl bootout`, as above.
 2. Put the whole `ledger` folder back, photos included.
-3. Run `.venv/bin/python -m social.cli start-clean`. It lists every post that waits in Blotato. **Delete there what must not go out**, then type `yes`.
-4. Run `remove` again for any photo you took out since the backup.
+3. Run `.venv/bin/python -m social.cli start-clean`. It lists every post that waits in Blotato, and does nothing until Blotato can be read. **Delete there what must not go out**, then type `yes`.
+4. Run `remove` again for any photo you took out since the backup. The old code may not be known any more: use `remove photo` and the number from the email about it.
 5. Resume with `launchctl enable` and `launchctl bootstrap`, as above.
 
-The next preview is made on the next Sunday, never the same day, for the week after it. Earlier previews can approve nothing any more, and no post of their weeks is offered again, also not one you deleted. Make a post by hand in Blotato if you need one before that.
+The next preview is made on the next Sunday, never the same day, for the week after it. Earlier previews can approve nothing any more, and no post of their weeks is offered again, also not one you deleted. Make a post by hand in Blotato if you need one before that. If posts of that next week already wait in Blotato, it is [not offered](#always-look-in-blotato) either, and they go out once.
 
 Posts that already wait in Blotato still go out. The Mini does not know those made after the backup. If their photo is withdrawn or you close their week's issue, delete them in Blotato's calendar yourself. No message may come about them.
 
@@ -347,4 +351,4 @@ Any change to the Acacia facts file or its claim scanner stops Acacia drafting a
 
 ## Tests
 
-`.venv/bin/python tools/test.py` runs every test offline, with Blotato, CompanyCam, Claude, GitHub and Mail simulated. Every test has a time limit. To see a sample preview, also offline: `.venv/bin/python -m social.cli demo`.
+`.venv/bin/python tools/test.py` runs every test offline, with Blotato, CompanyCam, Claude, GitHub and Mail simulated. Every test has a time limit.
