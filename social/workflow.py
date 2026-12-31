@@ -5,11 +5,11 @@ from datetime import datetime, timedelta
 
 from .api import RemoteError
 from .media import photo_ref
-from .planner import CT, account, caption, verify_copy
-from .sweep import had, matches, monday, waiting
+from .planner import CT, caption, verify_copy
+from .sweep import LEAD, had, matches, monday, same_slot, slot, words
 
-# A slot closer than this is not scheduled: Blotato needs a time that is still in the future.
-LEAD = timedelta(minutes=5)
+# How long posts are handed over before withdrawals and closings are looked at again.
+TURN = timedelta(minutes=5)
 # Google Business Profile: stay under 25 posts per location per day, counting everything in Blotato.
 GBP_DAILY_MAX = 24
 # Answers that mean Blotato refused the post, so it does not exist and can be made by hand.
@@ -77,30 +77,39 @@ def post_body(batch, day, platform, media):
     }
 
 
-def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_count):
-    """Hand one approved brand week to Blotato as scheduled posts. True once every post is settled.
+def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_count, look, go):
+    """Hand one approved brand week to Blotato as scheduled posts. True once every post is settled, False if the rest waits
+    for the next cycle, None if this turn is over: withdrawals and closings come first, and then it goes on.
 
-    current: destinations Blotato reports now. recheck(source): "ok" | "held" | "retry" for the photo
+    current: destinations Blotato reports now. recheck(photo): "ok" | "held" | "retry" for the photo
     and, for Acacia, the customer's permission. photo(sha): the approved JPEG kept on the Mini.
-    gbp_count(date): posts the Google location already has that day. A post that Hank made himself is found in the
-    calendar and not sent. Each post is claimed in the ledger first, so an unknown outcome is never sent twice.
+    gbp_count(date): posts the Google location already has that day. look(): the calendar as it is now, read for each post
+    number. It can take minutes, so go() (is the week's issue still open?), the photo and the clock are asked after it, before
+    each send. A post that Hank made himself is found there and not sent. Each post is claimed in the ledger first, so an
+    unknown outcome is never sent twice.
     """
     verify_copy(batch)
-    brand, posts, uploads, settled = batch["brand"], store.data["posts"], store.data["uploads"], True
+    brand, data, posts, uploads, settled = batch["brand"], store.data, store.data["posts"], store.data["uploads"], True
+    end, worked = clock() + TURN, False
 
     def settle(key, day, status, **more):
-        posts[key] = dict(status=status, due=day["time"], **more)
+        posts[key] = dict(dict(status=status, due=day["time"], time=day["time"]), **more)
         store.save()
 
+    def withdrawn(ready, day):
+        for key, _ in ready:
+            if key not in posts:
+                settle(key, day, "held", reason="its photo was withdrawn or changed. If the customer withdrew, "
+                       "open Blotato's calendar and check both brands: a post made by hand can carry it too")
+
     for day in batch["days"]:
-        slot = f"{brand}/{day['time'][:10]}"
         due = datetime.fromisoformat(day["time"])
         ready = []
         for platform in day["platforms"]:
-            key = f"{slot}/{platform}"
+            key = f"{brand}/{day['time'][:10]}/{platform}"
             if key in posts:
-                continue
-            if day["id"] in dropped:
+                settled &= "found" not in posts[key]  # not sure yet
+            elif day["id"] in dropped:
                 settle(key, day, "dropped")
             elif due - clock() < LEAD:
                 settle(key, day, "missed")
@@ -114,18 +123,17 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 ready.append((key, platform))
         if not ready:
             continue
-        about, media = {}, None
+        if worked and clock() >= end:
+            return None
+        worked, origins, media = True, {}, None
         if day["photo"]:
-            source = day["photo"]["source"]
-            verdict = recheck(source)
+            verdict = recheck(day["photo"])
             if verdict == "retry":
                 settled = False
                 continue
             if verdict != "ok":
-                for key, _ in ready:
-                    settle(key, day, "held", reason="its photo was withdrawn or changed. If the customer withdrew, "
-                           "open Blotato's calendar and check both brands: a post made by hand can carry it too")
-                continue
+                withdrawn(ready, day)
+                return None  # its other posts come down before anything else is sent
             # The address is unique, which is how the sweep finds the scheduled posts later, even after
             # Hank edits or moves them in Blotato.
             pixels = upload_key(brand, day)
@@ -133,32 +141,56 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 media = api.upload(photo(day["photo"]["sha"]))
                 uploads[pixels] = media
                 # Never thrown away: a copy of the post can wait in the calendar long after its slot is reopened.
-                store.data["ties"][media] = origin(day["photo"], media)
+                data["ties"][media] = origin(day["photo"], media)
                 store.save()
             media = uploads[pixels]
-            about = origin(day["photo"], media)
+            origins = origin(day["photo"], media)
+        calendar = look()
+        if data["conflict"]:
+            return False
         for key, platform in ready:
-            if due - clock() < LEAD:  # the upload or an earlier post took too long
+            post = slot(batch, day, platform) | dict(media=media)
+            about = origins | dict(to=post["to"], text=post["text"])
+            there = [w.id for w in calendar if matches(post, w)]
+            if there or key in data["seen"]:  # also if only this answer does not show it: `claim` finds out
+                sight = data["seen"].setdefault(key, dict(gone=""))
+                sight["id"] = there[0] if there else sight["id"]
+                settle(key, day, "uncertain", schedule=sight["id"], found=clock().isoformat(), **about)
+                settled = False
+                continue
+            if any(same_slot(post, w) for w in calendar):
+                settle(key, day, "held",
+                       reason="a post with its words waits there then, and only one of the two has a photo")
+                continue
+            sure, maybe = had(data, calendar, post["to"], monday(day["time"]), clock())
+            mine = {words(post["text"]), about.get("sha")}
+            if mine & sure:
+                settle(key, day, "held",
+                       reason="another post with its words or photo is on that account in the same week")
+                continue
+            if mine & maybe:
+                settled = False
+                continue
+            if day["photo"] and (verdict := recheck(day["photo"])) != "ok":
+                if verdict == "retry":
+                    settled = False
+                    break
+                withdrawn(ready, day)
+                return None
+            if not go():
+                return False
+            if due - clock() < LEAD:  # the upload, the calendar or an earlier post took too long
                 settle(key, day, "missed")
                 continue
-            about["to"] = account(platform, batch["destinations"][platform])
-            body = post_body(batch, day, platform, media)
-            about["text"] = body["post"]["content"]["text"]  # how its calendar entry is known: account, time and words
-            if not had(posts, about["to"], monday(day["time"])).isdisjoint({about["text"], about.get("sha", "")}):
-                settle(key, day, "held", reason="another post with its words or photo is on that account in the same week")
-                continue
             try:
-                if there := [w.id for w in waiting(api) if matches(dict(about, due=day["time"]), w)]:
-                    settle(key, day, "scheduled", schedule=there[0], **about)
-                    continue
                 settle(key, day, "uncertain", **about)
-                result = api.post("/posts", body)
+                result = api.post("/posts", post_body(batch, day, platform, media))
             except RemoteError as exc:
                 if exc.status == 429:  # a documented refusal: nothing was created
                     posts.pop(key, None)
                     store.save()
                     return False
-                if key in posts and exc.status in REFUSED:
+                if exc.status in REFUSED:
                     settle(key, day, "refused", reason=f"Blotato refused it (HTTP {exc.status})", **about)
                     continue
                 raise
@@ -176,5 +208,5 @@ def close_out(batch, store):
     for day in batch["days"]:
         for platform in day["platforms"]:
             key = f"{batch['brand']}/{day['time'][:10]}/{platform}"
-            store.data["posts"].setdefault(key, {"status": "missed", "due": day["time"]})
+            store.data["posts"].setdefault(key, dict(status="missed", due=day["time"], time=day["time"]))
     store.save()

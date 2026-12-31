@@ -20,8 +20,11 @@ from .mail import flush, forget_daily, queue_email, valid_address
 from .media import media_picker, photo_ref, recheck_company, recheck_repo
 from .planner import BRANDS, CT, FEEDS, LABELS, PREFIX, account, captions, has_posts, identity, last_slot, place, plan, render
 from .sources import check, refresh_repo
-from .sweep import CLI, LOOK, OPEN, UNFINISHED, claim, had, matches, message, name, past, sweep, take_down, today, told, waiting
-from .workflow import LEAD, BadApproval, approval, close_out, schedule
+from .sweep import (
+    CLI, LEAD, LOOK, OPEN, UNFINISHED, Incomplete, had, matches, message, name, past, read, recent, sweep, take_down,
+    taken_out, today, told, words,
+)
+from .workflow import BadApproval, approval, close_out, schedule
 from .writing import write_week
 
 LEDGER = {
@@ -36,6 +39,9 @@ LEDGER = {
     "check": {"deleted": [], "refused": [], "weeks": [], "photos": [], "public": [], "unsent": []},
     "restored": False,  # the ledger came from a backup: nothing is scheduled until Hank starts clean
     "start": "",  # after that: the Monday of the first week that is offered again
+    "seen": {},  # brand/date/platform: a post that Hank made himself where a preview has one, and since when it is "gone"
+    "erased": {},  # Blotato's ID of each post that was deleted, and its time: shown again, the answer is old
+    "conflict": "",  # since when Blotato shows such a post again
     "removed": [],  # photos Hank took out for good
     "withdrawn": {},  # each withdrawn photo Hank is reminded of, whom to ask about it, and the photo posts that waited
     "settings": {},  # the last good label and mailbox: a broken config.json never stops a withdrawal
@@ -77,6 +83,7 @@ class State:
             fresh = json.loads(json.dumps(LEDGER))
             self.data = fresh | saved | {"check": fresh["check"] | saved.get("check", {})}
             for row in self.data["posts"].values():  # an earlier version kept these only in the row
+                row.setdefault("time", row.get("due"))
                 if row.get("media"):
                     self.data["ties"].setdefault(row["media"], {k: row[k] for k in ("media", "project", "photo", "version")})
             # An earlier version's email can be out of date by now. Hank gets a fresh list instead.
@@ -295,15 +302,21 @@ class Cycle:
         self.step("permission sweep", self.permissions)
         if not self.problem:
             self.step("approvals repository", self.connect)
-        for week in sorted({p["week"] for p in self.store.data["previews"]}):
-            self.look_for_closing(week)
+        self.closings()
         if self.problem:
             self.broken_settings()
         else:
             self.everything_else()
+        self.send_mail()
+        return not self.failed
+
+    def send_mail(self):
         self.tell_check()
         flush(self.store, self.mailbox)
-        return not self.failed
+
+    def closings(self):
+        for week in sorted({p["week"] for p in self.store.data["previews"]}):
+            self.look_for_closing(week)
 
     def broken_settings(self):
         self.failed = True
@@ -344,11 +357,7 @@ class Cycle:
         self.issues = issues
 
     def look(self):
-        """Read the calendar, and save the IDs of new posts."""
-        calendar = waiting(self.api)
-        claim(self.store.data, calendar)
-        self.store.save()
-        return calendar
+        return read(self.store, self.api, self.clock())
 
     def tell_check(self):
         """After a closing or a withdrawal: one message, built when it is sent. If Mail fails, the next cycle builds
@@ -427,6 +436,15 @@ class Cycle:
         """Every cycle, for every photo still in the calendar. Returns the photos that could not be checked."""
         data = self.store.data
         unchecked, calendar = sweep(self.store, self.api, self.clock(), self.permitted)
+        if data["conflict"] and not recent(data["conflict"], self.clock()):
+            self.tell(
+                BRANDS,
+                "Blotato shows deleted posts again",
+                f"{LOOK}: https://my.blotato.com\n\nFor more than an hour Blotato has shown posts again whose delete it had "
+                "confirmed. The Mini cannot delete them and cannot tell whether they go out. Delete them there. Until then "
+                "nothing new is scheduled.",
+                once=f"{self.today}/conflict",
+            )
         withdrawn, check, here = data["withdrawn"], data["check"], {w.id for w in calendar}
         # The daily reminder, unless a message is due anyway.
         if withdrawn and not check["photos"] and today(self.clock(), "photos") not in data["mailed"]:
@@ -448,9 +466,10 @@ class Cycle:
         self.store.save()
         return unchecked
 
-    def recheck(self, source):
+    def recheck(self, photo):
         """The photo behind an approved post must still be there, unchanged and, for Acacia, permitted."""
-        if photo_ref(source) in self.store.data["removed"]:
+        source = photo["source"]
+        if not taken_out(self.store.data).isdisjoint({photo_ref(source), photo["sha"]}):
             return "held"
         try:
             if source["kind"] == "companycam":
@@ -560,9 +579,14 @@ class Cycle:
         check["weeks"] = sorted({*check["weeks"], *news})
         self.store.save()
         try:
-            calendar = self.look()
+            try:
+                calendar, whole = self.look(), True
+            except Incomplete as exc:
+                calendar, whole = exc.found, False  # what it does show is taken down now
             mine = {w.id: key for w in calendar for key, row in rows.items() if w.id == row.get("schedule") or matches(row, w)}
             calendar = take_down(self.store, self.api, calendar, [w for w in calendar if w.id in mine], self.clock())
+            if not whole:
+                raise Incomplete(calendar)
         except Exception:  # noqa: BLE001 - the message says to look in Blotato, and the next cycle tries again
             self.failed = True
             return False
@@ -652,6 +676,22 @@ class Cycle:
         elif preview["state"] == "approved":
             self.hand_over(preview)
 
+    def still_on(self, preview):
+        """Asked right before each send: the preview is approved, and its week's issues are read again."""
+        self.clear.discard(preview["week"])
+        self.look_for_closing(preview["week"])
+        return preview["state"] == "approved" and preview["week"] in self.clear
+
+    def between(self, preview):
+        """Between two turns of a hand-over: withdrawals and closings, and Hank hears of them now."""
+        self.fetched = False
+        if self.step("permission sweep", self.permissions) is None:
+            return False  # the calendar cannot be read now
+        self.clear.clear()
+        self.closings()
+        self.step("email", self.send_mail)
+        return preview["state"] == "approved" and preview["week"] in self.clear
+
     def ended(self, week):
         return self.today >= date.fromisoformat(week) + timedelta(days=7)
 
@@ -690,7 +730,10 @@ class Cycle:
         done = {}
         for batch in self.batches(preview):
             brand = batch["brand"]
-            done[brand] = self.step("scheduling", self.hand_over_brand, preview, batch, brands=[brand])
+            if preview["state"] == "approved":
+                done[brand] = self.step("scheduling", self.hand_over_brand, preview, batch, brands=[brand])
+        if preview["state"] != "approved":
+            return  # Hank closed the issue meanwhile
         self.step("calendar", self.look, brands=preview["brands"])
         for batch in self.batches(preview):
             if done[batch["brand"]]:
@@ -733,9 +776,14 @@ class Cycle:
             close_out(batch, self.store)
             return True
         check(batch["brand"], self.cfg, captions(batch), live=True)
-        return schedule(batch, preview["approval"]["drop"], self.store, self.api, self.clock,
-                        current=self.destinations(batch["brand"]), recheck=self.recheck, photo=self.photo,
-                        gbp_count=self.gbp_counter(batch))
+        while (done := schedule(
+            batch, preview["approval"]["drop"], self.store, self.api, self.clock, current=self.destinations(batch["brand"]),
+            recheck=self.recheck, photo=self.photo, gbp_count=self.gbp_counter(batch), look=self.look,
+            go=lambda: self.still_on(preview),
+        )) is None:
+            if not self.between(preview):
+                return False
+        return done
 
     def gbp_counter(self, batch):
         """Posts Blotato already has for the location on a day: scheduled, published or made by hand."""
@@ -814,7 +862,7 @@ class Cycle:
             preview = dict(week=week, brands=fresh, code=identity(batches), state="open", heard=fingerprint([]),
                            body=render(batches, self.earlier(week)))
             preview["photos"] = {
-                day["id"]: dict(photo=photo_ref(source), project=source.get("project_id"))
+                day["id"]: dict(photo=photo_ref(source), project=source.get("project_id"), sha=day["photo"]["sha"])
                 for batch in batches for day in batch["days"] if day["photo"] for source in [day["photo"]["source"]]
             }
             # Saved before it is opened: a crash in between finds the same issue again by its title.
@@ -860,19 +908,22 @@ class Cycle:
             return draft["captions"]
 
         # A post that waits at one of this week's times, such as one Hank moved there, takes that one slot and no more.
-        busy = {(w.place, datetime.fromisoformat(w.time)) for w in waiting(self.api) if w.time}
+        calendar = self.look()
+        if self.store.data["conflict"]:
+            return  # an old answer: the next cycle drafts it
+        busy = {(w.place, datetime.fromisoformat(w.time)) for w in calendar}
 
         # What each account has in this week already: from an earlier preview, or a post that Hank moved here.
-        data, has = self.store.data, {p: had(self.store.data["posts"], account(p, d), start) for p, d in destinations.items()}
+        data = self.store.data
+        has = {p: had(data, calendar, account(p, d), start, self.clock())[0] for p, d in destinations.items()}
 
         def taken(when, platform, what):
             row = f"{brand}/{when.date().isoformat()}/{platform}"
-            return (row in data["posts"] or when - self.clock() < LEAD or what in has[platform]
+            return (row in data["posts"] or when - self.clock() < LEAD or words(what) in has[platform]
                     or (account(platform, destinations[platform]), when) in busy)
 
         company_key = secret("COMPANYCAM_API_KEY") if brand == "acacia" else None
-        same = {tie.get("sha") for tie in data["ties"].values() if tie["photo"] in data["removed"]}
-        pick = media_picker(brand, cfg, company_key, removed=same.union(data["removed"]))
+        pick = media_picker(brand, cfg, company_key, removed=taken_out(data))
 
         def media(source, feeds):
             picked = pick(source, lambda photo: sum(

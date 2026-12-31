@@ -476,7 +476,8 @@ class IdNotSeen(Known):
         self.blind, self.web.blotato = True, blotato
         self.assertFalse(self.tick(SUNDAY + timedelta(minutes=15)))
         self.assertEqual(len(self.web.sent), 28)
-        self.assertNotIn('"schedule":', json.dumps(self.data["posts"]))
+        self.unseen = {k for k, r in self.data["posts"].items() if "schedule" not in r}
+        self.assertEqual(self.unseen, {f"acacia/2026-12-06/{p}" for p in ("facebook", "googlebusiness")})  # the last ones
         self.blind = False
 
     def test_the_next_cycle_finds_the_ids(self):
@@ -492,7 +493,7 @@ class IdNotSeen(Known):
             with self.subTest(copied=copied):
                 if not copied:
                     self.setUp()
-                key = next(k for k in self.data["posts"] if k.startswith("eden/") and k.endswith("/facebook"))
+                key = "acacia/2026-12-06/facebook"
                 own = self.one(key)
                 if copied:  # listed first, as it is the earlier one
                     copy = dict(self.web.schedules[own], sid="copy")
@@ -793,6 +794,8 @@ class FilledByHand(Known):
         self.filled()
         self.tick()
         self.assertEqual((len(self.web.sent), len(self.web.schedules)), (27, 28))
+        self.assertNotIn("Acacia Roofing: 14 posts", str(self.mail))  # one answer can be old: it counts after an hour
+        self.tick(self.now + timedelta(hours=1))
         row = self.data["posts"][self.KEY]
         self.assertEqual((row["status"], row["schedule"]), ("scheduled", "by hand"))
         self.assertIn("Acacia Roofing: 14 posts were handed to Blotato.", str(self.mail))
