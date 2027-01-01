@@ -237,8 +237,9 @@ class Restored(Look):
         self.assertEqual(self.cli("start-clean")[0], 0)
         self.tick()
         self.assertEqual((len(self.web.sent), self.data["previews"][0]["state"]), (35, "outdated"))
-        told = self.close()  # closing still takes down what the ledger knows, and lists the rest
-        self.assertEqual((self.deleted(told), told[0].count("Wed Dec 02, 10:00 AM CT")), ([32], 3))
+        told = self.close()
+        # The three that were sent after the backup are exactly like the preview, and its week is closed.
+        self.assertEqual((self.deleted(told), self.web.schedules), ([35], {}))
 
     def test_a_queued_email_of_the_backup_is_not_sent(self):
         self.tick()

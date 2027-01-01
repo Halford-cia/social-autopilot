@@ -1,12 +1,14 @@
-"""C403: Blotato's calendar can be slow, old or incomplete, and Hank moves, edits, copies and deletes posts in it."""
+"""C403 and C425: Blotato's calendar can be slow, old or incomplete, and Hank moves, edits, copies and deletes posts in it."""
 
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from base import SUNDAY
 from test_known import A2, MONDAY, Known, at
 
+from social.sweep import Waiting, claim, read
 from social.workflow import post_body
 
 OTHER = "https://storage.example.invalid/second.jpg"
@@ -218,7 +220,7 @@ class OldAnswer(Calendar):
         self.assertEqual(len(self.web.sent), 27)
         for minutes in (15, 30, 75):
             self.tick(SUNDAY + timedelta(hours=1, minutes=minutes))
-        self.assertEqual((len(self.web.sent), self.sent_to(A2), self.data["posts"][A2]["schedule"]), (27, 1, "by hand"))
+        self.assertEqual((len(self.web.sent), self.sent_to(A2), self.statuses(A2)), (27, 1, {A2: "hand"}))
         self.assertEqual(self.data["previews"][0]["state"], "done")
 
     def test_one_he_deleted_before_the_approval_does_not_count(self):
@@ -236,11 +238,11 @@ class OldAnswer(Calendar):
     def test_one_that_stays_unclear_until_its_time_is_named(self):
         self.filled()
         self.tick(at(1, 11, 50))
-        self.assertEqual(self.statuses(A2), {A2: "uncertain"})
+        self.assertEqual(self.statuses(A2), {})
         del self.web.schedules["by hand"]
         for minute in (0, 15):
             self.tick(at(1, 12, minute))
-        self.assertIn("Not scheduled: A2 · Facebook Page · a post with its account, time and words was in", str(self.mail))
+        self.assertIn("Not scheduled: A2 · Facebook Page · another post with its words or photo is or was", str(self.mail))
 
     def test_one_he_deletes_after_the_hand_over_stays_deleted(self):
         self.approved()
@@ -252,7 +254,7 @@ class OldAnswer(Calendar):
     def test_closing_takes_it_down_at_once(self):
         self.filled()
         self.tick(SUNDAY + timedelta(hours=1))
-        self.assertEqual(self.statuses(A2), {A2: "uncertain"})  # not sure yet
+        self.assertEqual(self.statuses(A2), {})  # not sure yet
         self.assertEqual((self.deleted(self.close()), self.web.schedules), ([28], {}))
 
     def test_one_without_the_photo_is_neither_sent_again_nor_deleted(self):
@@ -260,9 +262,10 @@ class OldAnswer(Calendar):
         self.by_hand()
         self.web.schedules["by hand"]["draft"]["content"]["mediaUrls"] = []
         self.comment("/approve " + self.code())
-        self.tick(SUNDAY + timedelta(minutes=15))
+        for minutes in (15, 75):
+            self.tick(SUNDAY + timedelta(minutes=minutes))
         self.assertEqual(len(self.web.sent), 34)
-        self.assertIn("Not scheduled: A2 · Facebook Page · a post with its words waits there then", str(self.mail))
+        self.assertIn("Not scheduled: A2 · Facebook Page · another post with its words", str(self.mail))
         self.close()
         self.assertEqual(set(self.web.schedules), {"by hand"})
 
@@ -305,6 +308,9 @@ class Repeat(Calendar):
                 self.moved()
                 self.web.schedules["new id"] = self.web.schedules.pop(self.sid)
                 self.tick(at(6, 12))
+                if not photo:  # only its words tell, so it counts after an hour
+                    self.assertEqual(self.statuses(E6), {})
+                    self.tick(at(6, 13))
                 self.assertEqual(self.statuses(E6), {E6: "held"})
 
     def test_one_old_answer_does_not_hide_the_move(self):
@@ -329,6 +335,19 @@ class Repeat(Calendar):
         self.assertEqual(self.data["previews"][1]["state"], "approved")
         self.tick(at(6, 13))
         self.assertEqual((self.statuses(E6), len(self.web.sent)), ({E6: "scheduled"}, 70))
+
+    def test_one_that_went_out_counts_whatever_an_old_answer_shows_later(self):
+        self.moved()
+        self.repo.comments.clear()
+        self.move(self.sid, "2026-12-07T15:30:00Z")
+        self.tick(at(7, 9))
+        self.web.publish(self.sid)
+        self.tick(at(7, 10))
+        with self.old_answers(self.before):
+            self.tick(at(7, 11))
+        self.comment("/approve " + self.code(1), issue=2)
+        self.tick(at(7, 12))
+        self.assertEqual(self.statuses(E6), {E6: "held"})
 
 
 class SamePicture(Calendar):
@@ -405,3 +424,242 @@ class Unfinished(Calendar):
     def of_photo(self, job):
         media = {row["media"] for row in self.data["posts"].values() if row["project"] == job}
         return {i for i, s in self.web.schedules.items() if media & set(s["draft"]["content"]["mediaUrls"])}
+
+
+class ByHand(Calendar):
+    """Hank fills Tuesday's Facebook slot himself. His post is compared afresh at every reading and is never the Mini's."""
+
+    def setUp(self):
+        super().setUp()
+        self.tick()
+        self.by_hand()
+        self.own = self.web.schedules["by hand"]["draft"]["content"]
+        self.hour(0.5)
+        self.assertIn("by hand", str(self.data["shown"]))
+
+    def hour(self, hours):
+        self.tick(SUNDAY + timedelta(hours=hours))
+
+    def approve(self):
+        self.comment("/approve " + self.code())
+
+    def test_a_withdrawn_photo_goes_at_every_stage(self):
+        for stage in ("before the approval", "waiting", "counted", "new preview"):
+            with self.subTest(stage=stage):
+                self.setUp()
+                if stage in ("waiting", "counted"):
+                    self.approve()
+                    self.hour(1)
+                if stage == "counted":
+                    self.hour(2)
+                    self.assertEqual(self.statuses(A2), {A2: "hand"})
+                if stage == "new preview":
+                    self.cli("new-preview")
+                self.web.labels["702"] = []
+                self.hour(3)
+                self.assertNotIn("by hand", self.web.schedules)
+                self.assertIn("CompanyCam photo 102 from job 702", self.checks()[-1])
+
+    def test_closing_the_week_takes_it_down_only_if_it_still_matches(self):
+        for change in (None, "words", "photo", "time"):
+            with self.subTest(change=change):
+                self.setUp()
+                self.approve()
+                self.hour(1)
+                self.hour(2)
+                if change == "words":
+                    self.own["text"] = "Our office is closed on Tuesday."
+                elif change == "photo":
+                    self.own["mediaUrls"] = []
+                elif change == "time":
+                    self.move("by hand", "2026-12-01T18:16:00Z")
+                self.close(SUNDAY + timedelta(hours=3))
+                self.assertEqual(set(self.web.schedules), {"by hand"} if change else set())
+
+    def test_an_edited_one_no_longer_fills_the_slot(self):
+        self.own.update(text="Our office is closed on Tuesday.", mediaUrls=[])
+        self.approve()
+        for hours in (1, 1.5, 2):
+            self.hour(hours)
+        self.assertEqual((self.statuses(A2), len(self.web.sent)), ({A2: "scheduled"}, 35))
+        self.close()
+        self.assertEqual(set(self.web.schedules), {"by hand"})
+
+    def test_one_that_was_moved_and_went_out_is_not_sent_again(self):
+        self.approve()
+        self.tick(MONDAY + timedelta(minutes=60))
+        self.move("by hand", "2026-11-30T14:30:00Z")
+        self.tick(MONDAY + timedelta(minutes=75))
+        self.web.publish("by hand")
+        for minutes in (91, 150, 240):
+            self.tick(MONDAY + timedelta(minutes=minutes))
+            self.assertEqual((self.statuses(A2), len(self.web.sent)), ({A2: "held"}, 34))
+        self.assertIn("Not scheduled: A2 · Facebook Page · another post with its words", str(self.mail))
+
+    def test_a_withdrawal_meanwhile_does_not_hold_back_the_email(self):
+        self.approve()
+        self.hour(1)
+        self.web.labels["702"] = []
+        self.hour(1.25)
+        self.assertEqual(self.data["previews"][0]["state"], "done")
+        self.assertIn("Acacia Roofing · week of 2026-11-30 was handed to Blotato", self.subjects())
+
+    def test_the_hour_starts_again_when_it_shows_again(self):
+        self.approve()
+        self.hour(1)
+        post = self.web.schedules.pop("by hand")
+        self.hour(1.5)
+        with self.old_answers(copy(self.web.schedules) | {"by hand": post}):
+            self.hour(2.25)  # more than an hour after the first time
+        self.assertEqual(self.statuses(A2), {})
+        for hours in (2.5, 3, 3.75):
+            self.hour(hours)
+        self.assertEqual((self.statuses(A2), self.sent_to(A2)), ({A2: "scheduled"}, 1))
+
+    def test_two_in_one_slot_are_both_named_and_both_stay(self):
+        self.setUp()
+        del self.data["shown"]  # the Mini never saw it, and the calendar hides it now
+        self.save()
+        self.approve()
+        with self.old_answers({}):
+            self.hour(1)
+        for hours in (1.25, 1.5):
+            self.hour(hours)
+        told = [m for m in self.mail if m[1] == "Acacia Roofing · A2 · Facebook Page has more than one post"]
+        self.assertEqual((len(told), told[0][2].count("Tue Dec 01, 12:15 PM CT"), self.sent_to(A2)), (1, 2, 2))
+        self.assertNotEqual(self.data["posts"][A2]["schedule"], "by hand")
+
+    def test_of_two_alike_without_a_photo_neither_becomes_the_minis(self):
+        row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words", status="uncertain")
+        posts = [Waiting(i, "facebook", "page", row["time"], set(), "Words") for i in ("one", "two")]
+        for count, status in ((2, "uncertain"), (1, "scheduled")):
+            data = dict(self.data, posts={A2: dict(row)}, shown={})
+            claim(data, posts[:count], SUNDAY)
+            self.assertEqual(data["posts"][A2]["status"], status)
+
+    def test_a_new_preview_offers_the_slot_again(self):
+        self.approve()
+        for hours in (1, 2):
+            self.hour(hours)
+        self.assertEqual(self.statuses(A2), {A2: "hand"})
+        self.cli("new-preview")
+        self.assertEqual(self.statuses(A2), {})
+
+    def test_one_that_is_found_just_before_its_time_is_named_as_his(self):
+        self.approve()
+        self.tick(at(1, 12, 11))
+        self.assertEqual(self.statuses(A2), {A2: "hand"})
+
+
+class HandOver(Calendar):
+    def test_a_photo_withdrawn_between_two_sends_comes_down_in_the_same_cycle(self):
+        self.tick()
+        self.comment("/approve " + self.code())
+        real, sent = self.web.blotato, []
+
+        def blotato(method, path, *more):
+            answer = real(method, path, *more)
+            if method == "POST" and len(self.web.sent) > len(sent):
+                sent.append(path)
+                if self.sent_on_tuesday():
+                    self.web.labels["702"] = []
+            return answer
+
+        with patch.object(self.web, "blotato", blotato):
+            self.tick()
+        self.assertEqual((self.sent_on_tuesday(), self.web.labels["702"]), ([], []))
+
+    def test_a_delete_whose_answer_is_lost_counts_and_the_week_can_be_sent_again(self):
+        self.approved()
+        real, lost = self.web.blotato, set()
+
+        def blotato(method, path, *more):
+            answer = real(method, path, *more)
+            if method == "DELETE" and path not in lost:
+                lost.add(path)
+                raise TimeoutError
+            return answer
+
+        with patch.object(self.web, "blotato", blotato):
+            self.assertEqual((self.deleted(self.close()), len(lost), self.web.schedules), ([35], 35, {}))
+        self.assertEqual(self.data["posts"], {})
+
+    def test_one_deleted_while_the_pages_came_in_is_not_learned_again(self):
+        post = Waiting("one", "facebook", "page", "2026-12-01T18:15:00+00:00", set(), "Words")
+        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, conflict=""), save=lambda: None)
+
+        def waiting(_):
+            store.data["erased"]["one"] = post.time
+            return [post]
+
+        with patch("social.sweep.waiting", waiting):
+            self.assertEqual((read(store, None, lambda: SUNDAY), store.data["shown"], store.data["conflict"]), ([], {}, ""))
+
+    def sent_on_tuesday(self):
+        return [s for s in self.web.schedules.values() if datetime.fromisoformat(s["scheduledAt"]) == at(1, 12, 15)
+                and s["draft"]["accountId"].startswith("acacia")]
+
+
+class LastHour(Calendar):
+    """Posts that are due soon come first, and one whose photo nobody could check in time does not go out."""
+
+    def setUp(self):
+        super().setUp()
+        self.approved()
+        self.tick(MONDAY - timedelta(hours=1))
+        self.mail.clear()
+
+    def first(self):
+        return [s for s in self.web.schedules.values() if s["scheduledAt"].startswith("2026-11-30T14:15")]
+
+    def test_no_answer_takes_down_only_what_is_due_within_the_hour(self):
+        self.web.fail["GET", "/v2/projects"] = 503
+        self.tick(MONDAY)
+        self.assertEqual(len(self.web.schedules), 35)  # 75 minutes are left
+        self.tick(MONDAY + timedelta(minutes=20))
+        self.assertEqual((self.first(), len(self.web.schedules)), ([], 32))
+        self.assertIn("Mon Nov 30, 08:15 AM CT · CompanyCam photo 101 from job 701", self.checks()[0])
+        self.assertIn("make them by hand", self.checks()[0])
+        self.assertEqual(set(self.statuses("acacia/2026-11-30").values()), {"held"})
+
+    def test_one_missing_answer_is_asked_again_at_once(self):
+        real, failed = self.web.companycam, []
+
+        def companycam(method, path, *more):
+            if "/701/" in path and not failed:
+                failed.append(path)
+                raise TimeoutError
+            return real(method, path, *more)
+
+        with patch.object(self.web, "companycam", companycam):
+            self.assertTrue(self.tick(MONDAY + timedelta(minutes=20)))
+        self.assertEqual((len(self.first()), failed), (3, ["/v2/projects/701/labels"]))
+
+    def test_it_is_deleted_before_the_calendar_or_another_photo_is_read(self):
+        self.web.labels["701"] = []
+        self.web.calls.clear()
+        self.tick(MONDAY + timedelta(minutes=20))
+        calls = [(method, path) for method, _, path in self.web.calls]
+        self.assertEqual([method for method, _ in calls[:4]], ["GET", "DELETE", "DELETE", "DELETE"])
+        self.assertEqual(calls[0][1], "/v2/projects/701/labels")
+
+    def test_a_slow_calendar_or_companycam_does_not_hide_a_withdrawal_or_a_closing(self):
+        for slow in ("blotato", "companycam"):
+            for how in ("label", "close"):
+                with self.subTest(slow=slow, how=how):
+                    self.setUp()
+                    real, gone = getattr(self.web, slow), []
+
+                    def service(method, path, *more, real=real, gone=gone, how=how):
+                        if method == "GET":
+                            self.now += timedelta(seconds=200)
+                            if self.now >= MONDAY + timedelta(minutes=23):
+                                self.repo.by_hank.add(1) if how == "close" else self.web.labels.update({"701": []})
+                        if not self.first() and not gone:
+                            gone.append(self.now)
+                        return real(method, path, *more)
+
+                    with patch.object(self.web, slow, service):
+                        self.tick(MONDAY + timedelta(minutes=16))
+                    self.assertEqual(self.first(), [])
+                    self.assertLess(gone[0] if gone else self.now, MONDAY + timedelta(minutes=45))

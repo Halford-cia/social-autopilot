@@ -36,7 +36,7 @@ if __name__ == "__main__":
         f"{path.stem}.{name}"
         for path in sorted((ROOT / "test").glob("test_*.py"), key=lambda p: -p.stat().st_size)
         for name in re.findall(r"^class (\w+)", path.read_text(), re.M)
-        if name not in ("Case", "Mini", "CommandLine", "Known", "Look")
+        if name not in ("Case", "Mini", "CommandLine", "Known", "Look", "Calendar")
     ]
     wanted = [n for n in names if not sys.argv[1:] or sys.argv[1] in n]
     with ThreadPoolExecutor(3) as pool:

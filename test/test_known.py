@@ -128,11 +128,11 @@ class Closed(Known):
                 raise TimeoutError  # gone again right after the deletes
             return real(method, path, query, body)
 
+        self.assertEqual(self.web.schedules, {})  # by their saved IDs, without the calendar
         self.web.blotato = blotato
-        self.assertEqual(self.told(), [])
-        self.assertEqual(self.web.schedules, {})
-        self.web.blotato = real
         self.assertEqual(self.deleted(self.told()), [35])
+        self.web.blotato = real
+        self.assertEqual(self.told(), [])
 
     def test_another_version_goes_out_once(self):
         """Closed and asked for again in one visit, before the Mini saw either."""
@@ -796,22 +796,25 @@ class FilledByHand(Known):
         self.assertEqual((len(self.web.sent), len(self.web.schedules)), (27, 28))
         self.assertNotIn("Acacia Roofing: 14 posts", str(self.mail))  # one answer can be old: it counts after an hour
         self.tick(self.now + timedelta(hours=1))
-        row = self.data["posts"][self.KEY]
-        self.assertEqual((row["status"], row["schedule"]), ("scheduled", "by hand"))
-        self.assertIn("Acacia Roofing: 14 posts were handed to Blotato.", str(self.mail))
+        self.assertEqual(self.data["posts"][self.KEY]["status"], "hand")
+        self.assertIn("Filled by you: A1 · Facebook Page", str(self.mail))
+        self.assertIn("Acacia Roofing: 13 posts were handed to Blotato.", str(self.mail))
         self.assertEqual((self.deleted(self.close()), self.web.schedules), ([28], {}))
 
-    def test_one_minute_later_is_another_post(self):
+    def test_one_minute_later_is_not_sent_again_and_never_deleted(self):
         self.filled(minutes=1)
         self.tick()
-        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (28, 29))
+        self.tick(self.now + timedelta(hours=1))
+        self.assertEqual((len(self.web.sent), len(self.web.schedules)), (27, 28))
+        self.assertIn("Not scheduled: A1 · Facebook Page · another post with its words", str(self.mail))
+        self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([27], {"by hand"}))
 
     def test_nothing_is_sent_while_the_calendar_cannot_be_read(self):
         self.filled()
         for status in (403, 429, 503):
             self.web.fail["GET", "/v2/schedules"] = status
             self.tick()
-            self.assertEqual((self.web.sent, set(self.data["posts"])), ([], {self.KEY}))  # his own, found before
+            self.assertEqual((self.web.sent, set(self.data["posts"])), ([], set()))
         self.web.fail.clear()
         self.tick()
         self.assertEqual(len(self.web.sent), 27)

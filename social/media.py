@@ -393,13 +393,13 @@ def recheck_repo(source, repo):
     return "ok" if data is not None and blob_sha(data) == source.get("blob") else "held"
 
 
-def media_picker(brand, config, company_key=None, removed=()):
+def media_picker(brand, config, company_key=None, removed=(), fetch=request):
     """pick(card source) -> {"jpeg": screened pixels, "sha": their digest, "source": where they came from} or None.
     Nothing is uploaded here. removed: photos and digests never to pick, because Hank took them out."""
     photos, shown = None, {None}  # the same picture can be filed twice, and no account gets it twice in one week
     spare = []  # cleared and not used yet: a photo of Acacia that one day passed over can go on another
     if brand == "acacia":
-        photos = company_photos(company_key, permission_tag=config["brands"]["acacia"]["photoPermissionTag"])
+        photos = company_photos(company_key, fetch, permission_tag=config["brands"]["acacia"]["photoPermissionTag"])
     if brand == "eden":
         # Select from current upstream main, never a stale local ref; a failed fetch raises.
         refresh_repo(config["edenRepo"])
@@ -418,7 +418,7 @@ def media_picker(brand, config, company_key=None, removed=()):
                 if photo_ref(origin) in removed:
                     continue
                 try:
-                    data = request("GET", url, raw=True)
+                    data = fetch("GET", url, raw=True)
                 except RemoteError:
                     continue
                 yield from cleared(data, origin)

@@ -59,7 +59,9 @@ class CommandLine(Mini):
         """As if these posts had been held, and never reached Blotato."""
         for key in keys:
             row = self.data["posts"][key]
-            del self.web.schedules[row.pop("schedule")]
+            i = row.pop("schedule")
+            del self.web.schedules[i]
+            self.data["shown"] = {k: entry for k, entry in self.data["shown"].items() if entry["id"] != i}
             row.update(status="held")
         self.save()
 

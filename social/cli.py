@@ -91,7 +91,7 @@ def remove_photo(what, post, api):
         return 1
     with State(ledger) as store:
         try:
-            remove(store, api, now(), photos)
+            remove(store, api, now, photos)
         except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on, and the message below says to look
             print(UNFINISHED)
             return 1
