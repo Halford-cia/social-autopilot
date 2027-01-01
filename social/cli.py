@@ -58,11 +58,10 @@ def yes(question):
 
 def show(store, api):
     """Print the same message the timer emails, from the calendar as it is now."""
-    text = message(store, api)
-    print(text or UNFINISHED)
-    if text:
-        told(store, now())
-    return 0 if text else 1
+    whole, _, text = message(store, api)
+    print(text)
+    told(store, now(), whole, screen=True)
+    return int(not whole)
 
 
 def remove_photo(what, post, api):

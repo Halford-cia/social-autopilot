@@ -1,6 +1,7 @@
 """Closing the issue takes the week down. A post is known by Blotato's own ID, or by its account, time and words."""
 
 import json
+import re
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -41,7 +42,7 @@ class Known(CommandLine):
 
     def deleted(self, messages):
         """How many posts the messages say were deleted."""
-        return [int(m.split()[1]) for m in messages]
+        return [int(re.search(r"^Deleted (\d+) post", m, re.M)[1]) for m in messages]
 
     def text_week(self):
         """No Acacia photo is permitted, so Facebook and Google get text alone."""
@@ -389,14 +390,13 @@ class AnySettings(Known):
 
 
 class Moved(Known):
-    def test_a_move_that_changed_the_id_is_listed_and_not_deleted(self):
+    def test_a_move_that_changed_the_id_is_known_by_the_address_of_its_photo(self):
         self.approved()
         self.tick(MONDAY)
         item = self.web.schedules.pop(self.one("eden/2026-12-06/facebook"))
         self.web.schedules["new id"] = dict(item, scheduledAt="2026-12-07T04:30:00Z")
         told = self.close()
-        self.assertEqual((self.deleted(told), set(self.web.schedules)), ([34], {"new id"}))
-        self.assertIn("  Sun Dec 06, 10:30 PM CT · Stay Eden · Facebook Page · photo · ", told[0])
+        self.assertEqual((self.deleted(told), self.web.schedules), ([35], {}))
         self.cli("new-preview")  # and its slot is not offered a second time
         self.tick()
         self.assertIn("E7 · Sun Dec 06, 07:30 PM CT · Facebook Page · already handed to Blotato", self.repo.bodies[2])
@@ -439,7 +439,7 @@ class MovedText(Known):
             self.assertEqual(row["schedule"], self.one(key))
 
     def test_moved_posts_come_down_and_hanks_own_stay(self):
-        """Tuesday and Wednesday changed places, and Thursday has another ID. An announcement of his own waits at that time."""
+        """Tuesday and Wednesday changed places. Thursday has another ID and no photo, so nothing proves that the Mini made it."""
         tuesday, wednesday = self.one(A2), self.one("acacia/2026-12-02/facebook")
         self.move(tuesday, "2026-12-02T16:00:00Z")
         self.move(wednesday, "2026-12-01T18:15:00Z")
@@ -449,13 +449,13 @@ class MovedText(Known):
         own["draft"]["content"]["text"] = "New announcement"
         self.web.schedules |= {"same words": dict(gone, sid="x"), "other words": dict(own, sid="y")}
         told = self.close(MONDAY + timedelta(hours=1))
-        self.assertEqual((set(self.web.schedules), self.deleted(told)), ({"other words"}, [28]))
-        self.assertEqual(told[0].count("  Thu Dec 03, 12:15 PM CT · Acacia Roofing · Facebook Page · no photo · "), 1)
+        self.assertEqual((set(self.web.schedules), self.deleted(told)), ({"same words", "other words"}, [27]))
+        self.assertEqual(told[0].split("Deleted ")[0].count("A4 · Thu Dec 03, 12:15 PM CT · Acacia Roofing · Facebook Page"), 2)
         self.assertIn("New announcement", told[0])
-        self.cli("new-preview")  # his own post takes that one slot, and nothing else
+        self.cli("new-preview")  # they take that one slot, and nothing else
         self.tick()
         self.assertEqual(self.repo.bodies[2].split("### A4 ")[1].split("### ")[0].count("Not offered: Instagram, Facebook Page."), 1)
-        self.assertNotIn("already handed to Blotato", self.repo.bodies[2])
+        self.assertEqual(self.repo.bodies[2].count("already handed to Blotato"), 1)
 
 
 class IdNotSeen(Known):
@@ -488,7 +488,8 @@ class IdNotSeen(Known):
                          {k: self.one(k) for k in self.data["posts"]})
 
     def test_a_post_moved_meanwhile_is_left_to_hank_and_one_at_the_time_sent_is_ours(self):
-        """Hank moved the post before its ID was read, and a copy may stand at the time the Mini sent."""
+        """Hank moved the post before its ID was read, and a copy may stand at the time the Mini sent. Blotato confirmed the
+        post, so the only new one like it is the Mini's."""
         for copied in (True, False):
             with self.subTest(copied=copied):
                 if not copied:
@@ -502,11 +503,14 @@ class IdNotSeen(Known):
                 self.tick()
                 told = self.close()
                 self.assertEqual(set(self.web.schedules), {own})
-                self.assertEqual((self.deleted(told), told[0].count(" CT · ")), ([27 + copied], 1))
+                self.assertEqual(self.deleted(told), [27 + copied])
+                self.assertEqual(told[0].split("still shows")[1].count(" CT · "), 1)
+                self.assertIn("A7 · Sat Dec 05, 04:00 PM CT · ", told[0].split("Deleted ")[0])
 
 
 class LostReply(Known):
-    def test_it_is_known_if_it_arrived_and_if_hank_made_it_by_hand(self):
+    def test_an_unsure_send_of_a_text_post_gives_no_ownership(self):
+        """C445: the post Hank made by hand looked exactly like the one whose answer was lost, and the Mini took it for its own."""
         self.web.labels = {}
         self.tick()
         self.comment("/approve " + self.code())
@@ -524,23 +528,25 @@ class LostReply(Known):
         self.tick()
         self.tick()
         unknown = {k: r for k, r in self.data["posts"].items() if r["status"] == "uncertain"}
-        self.assertEqual(len(unknown), 1)  # the other one is in the calendar, exactly as it was sent
-        self.assertEqual(str(self.mail).count("UNKNOWN: look for it"), 1)
+        self.assertEqual(len(unknown), 2)  # one of them is in the calendar, exactly as it was sent
+        self.assertEqual(str(self.mail).count("UNKNOWN: look for it"), 2)
         self.assertNotIn("Not scheduled", str(self.mail))
-        key = next(iter(unknown))
+        arrived = {s["sid"] for s in self.web.schedules.values()} - {r.get("id") for r in self.data["posts"].values()}
+        key = next(k for k in unknown if k.startswith("acacia"))
         brand, _, platform = key.split("/")
         day = next(d for d in self.data["drafts"][f"{brand}/2026-11-30"]["batch"]["days"] if d["time"] == unknown[key]["due"])
         body = post_body(self.data["drafts"][f"{brand}/2026-11-30"]["batch"], day, platform,
                          unknown[key].get("media"))["post"]
         self.web.schedules["by hand"] = dict(draft=body, scheduledAt=day["time"], sid="by hand")
         self.tick()
-        self.assertEqual(self.data["posts"][key]["schedule"], "by hand")
-        self.close()
-        self.assertEqual(self.web.schedules, {})
+        self.assertNotIn("schedule", self.data["posts"][key])
+        told = self.close()
+        self.assertEqual({s["sid"] for s in self.web.schedules.values()}, arrived | {"by hand"})
+        self.assertEqual((self.deleted(told), told[0].split("Deleted ")[0].count(" CT · ")), ([26], 2))
 
 
 class SameByHand(Known):
-    def test_two_that_match_only_each_other_are_both_deleted(self):
+    def test_two_exactly_like_a_slot_both_stay_and_are_named(self):
         self.web.labels = {}
         self.tick()
         batch = self.data["drafts"]["acacia/2026-11-30"]["batch"]
@@ -551,17 +557,20 @@ class SameByHand(Known):
         self.tick()
         self.assertEqual(len(self.web.sent), 27)  # his own post took the place of one
         self.web.schedules["twin"] = dict(self.web.schedules["by hand"], sid="twin")
-        self.assertEqual((self.deleted(self.close()), self.web.schedules), ([29], {}))
+        told = self.close()
+        self.assertEqual((self.deleted(told), set(self.web.schedules)), ([27], {"by hand", "twin"}))
+        self.assertEqual(told[0].split("Deleted ")[0].count("  A1 · Mon Nov 30, 08:15 AM CT · Acacia Roofing · "), 2)
 
-    def test_so_are_two_of_a_withdrawn_photo_also_with_another_address(self):
+    def test_so_do_two_of_a_withdrawn_photo_with_another_address(self):
         self.approved()
         twin = json.loads(json.dumps(self.web.schedules[self.one(A2)]))
         twin["draft"]["content"]["mediaUrls"] = ["https://storage.example.invalid/second.jpg"]
         near = dict(twin, scheduledAt="2026-12-01T19:15:00Z")
         self.web.schedules |= {"twin": dict(twin, sid="twin"), "another time": dict(near, sid="near")}
         self.web.labels["702"] = []
-        self.assertEqual(self.deleted(self.told(MONDAY)), [4])
-        self.assertEqual((len(self.web.schedules), "another time" in self.web.schedules), (33, True))
+        told = self.told(MONDAY)
+        self.assertEqual((self.deleted(told), len(self.web.schedules)), ([3], 34))
+        self.assertEqual(told[0].split("Deleted ")[0].count("  A2 · Tue Dec 01, "), 2)
 
     def test_the_second_one_is_tried_again_when_blotato_refuses(self):
         self.approved()
@@ -731,10 +740,10 @@ class StillWithdrawn(Known):
             with self.subTest(how=how):
                 self.setUp()
                 self.approved()
-                other = self.twin(scheduledAt="2026-12-01T18:16:00Z")
-                self.web.schedules |= {"twin": self.twin(), "other": other}
+                hand, own = self.twin(), self.one(A2)
+                self.web.schedules["hand"] = hand
                 self.tick(MONDAY)
-                self.web.fail["DELETE", "/v2/schedules/twin"] = 503
+                self.web.fail["DELETE", "/v2/schedules/" + own] = 503
                 if how == "remove":
                     self.assertIn("COULD NOT DELETE", self.cli("remove", "702")[1])
                 else:
@@ -742,18 +751,19 @@ class StillWithdrawn(Known):
                     self.assertIn("COULD NOT DELETE", self.told()[0])
                 self.assertEqual((len(self.web.schedules), self.told()), (34, []))  # told once a day
                 if how == "closed later":
-                    self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([32], {"twin", "other"}))
+                    self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([32], {own, "hand"}))
                 self.assertIn("COULD NOT DELETE", self.told(MONDAY + timedelta(days=1))[0])
+                self.assertTrue(self.mail[-1][1].startswith("2 posts still wait · "))  # also the one only Hank can delete
                 self.web.fail.clear()
                 self.assertEqual(self.deleted(self.told()), [1])
-                self.assertNotIn("twin", self.web.schedules)
-                self.assertEqual(self.web.schedules["other"], other)
-                self.assertEqual(self.data["posts"][A2]["status"], "withdrawn")  # its slot stays closed
+                self.assertNotIn(own, self.web.schedules)
+                self.assertEqual(self.web.schedules["hand"], hand)
+                if how != "closed later":
+                    self.assertEqual(self.data["posts"][A2]["status"], "withdrawn")  # its slot stays closed
 
     def test_closing_alone_takes_it_down_when_companycam_does_not_answer(self):
         self.approved()
-        self.web.schedules["twin"] = self.twin()
-        self.web.fail["DELETE", "/v2/schedules/twin"] = 503
+        self.web.fail["DELETE", "/v2/schedules/" + self.one(A2)] = 503
         self.web.labels["702"] = []
         self.tick(MONDAY)
         self.web.fail = {("GET", "/v2/projects"): 503}
@@ -766,8 +776,9 @@ class StillWithdrawn(Known):
         self.assertEqual(self.deleted(self.told(MONDAY)), [3])
         self.assertEqual(self.told(), [])
         self.web.schedules["late"] = late
-        self.assertEqual(self.deleted(self.told()), [1])
-        self.assertNotIn("late", self.web.schedules)
+        self.assertEqual((self.told(), len(self.mail), "late" in self.web.schedules), ([], 1, True))
+        self.assertEqual(self.mail[0][1], "1 post still waits · Stay Eden + Acacia Roofing · open Blotato's calendar now")
+        self.assertIn("  A2 · Tue Dec 01, 12:15 PM CT · ", self.mail[0][2].split("Deleted ")[0])
 
 
 class FilledByHand(Known):
@@ -799,7 +810,7 @@ class FilledByHand(Known):
         self.assertEqual(self.data["posts"][self.KEY]["status"], "hand")
         self.assertIn("Filled by you: A1 · Facebook Page", str(self.mail))
         self.assertIn("Acacia Roofing: 13 posts were handed to Blotato.", str(self.mail))
-        self.assertEqual((self.deleted(self.close()), self.web.schedules), ([28], {}))
+        self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([27], {"by hand"}))
 
     def test_one_minute_later_is_not_sent_again_and_never_deleted(self):
         self.filled(minutes=1)
@@ -878,10 +889,9 @@ class PhotoTie(Known):
                 self.tick(MONDAY)
                 copy = json.loads(json.dumps(self.web.schedules[self.one(A2)]))
                 copy["draft"]["target"] = {"targetType": "threads"}
+                self.close(MONDAY + timedelta(hours=1))
+                self.assertEqual(self.web.schedules, {})
                 self.web.schedules["copy"] = dict(copy, scheduledAt="2026-12-03T17:00:00Z", sid="copy")
-                self.tick(MONDAY + timedelta(hours=1))
-                self.close()
-                self.assertEqual(set(self.web.schedules), {"copy"})
                 self.assertEqual(self.cli("new-preview")[0], 0)
                 self.assertNotIn(A2, self.data["posts"])
                 self.tick()
@@ -927,8 +937,8 @@ class OldLedger(Known):
                 self.cli(command, *["702"] * (command == "remove"))
                 self.assertFalse(doomed & set(self.web.schedules))
                 self.assertEqual(len(self.web.schedules), 32)
-                told = self.close()  # this ledger never saved a calendar ID or the words, so every post is left to Hank
-                self.assertEqual((self.deleted(told), told[0].count(" CT · ")), ([0], 32))
+                # This ledger never saved a calendar ID or the words, but it did save the addresses of the photos.
+                self.assertEqual((self.deleted(self.close()), self.web.schedules), ([32], {}))
 
     def test_an_approval_from_an_earlier_version_sends_nothing_more(self):
         self.tick()

@@ -249,7 +249,7 @@ class Withdrawn(CommandLine):
 
     def test_remove_while_blotato_fails_says_what_it_can_and_the_next_cycle_finishes_it(self):
         self.now = MONDAY
-        self.web.fail = {("GET", "/v2/schedules"): 503}
+        self.web.fail = {("GET", "/v2/schedules"): 503, ("DELETE", "/v2/schedules"): 503}
         code, text = self.cli("remove", self.code(), "A4")
         self.assertEqual((code, text.split("\n")[1:]), (1, ["The Mini could not finish. Open Blotato's calendar and check both brands."]))
         self.web.fail = {("DELETE", "/v2/schedules"): 503}
@@ -686,6 +686,8 @@ class TwoPhotos(CommandLine):
         both = next(i for i in self.tuesday if self.web.schedules[i]["draft"]["target"]["targetType"] == "instagram")
         self.web.schedules[both]["draft"]["content"]["mediaUrls"].append(wednesday)
         self.assertEqual(self.cli("remove", self.code(), "A3")[0], 0)
+        self.assertIn(both, self.web.schedules)  # last seen without that photo, and one answer can be old
+        self.tick()
         self.assertEqual(self.data["posts"]["acacia/2026-12-01/instagram"]["status"], "withdrawn")
         self.assertEqual(self.data["posts"]["acacia/2026-12-01/facebook"]["status"], "scheduled")
         self.assertEqual(len(self.web.schedules), 35 - 4)

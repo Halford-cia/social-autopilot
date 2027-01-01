@@ -129,15 +129,16 @@ class AtTheMoment(Look):
 
     def test_only_what_was_deleted_is_kept_for_later(self):
         self.approved()
-        self.web.schedules["copy"] = dict(self.web.schedules[self.one("acacia/2026-12-01/facebook")], sid="copy",
-                                          scheduledAt="2026-12-02T18:15:00Z")
+        copy = json.loads(json.dumps(self.web.schedules[self.one("acacia/2026-12-01/facebook")]))
+        copy["draft"]["content"]["mediaUrls"] = []
+        self.web.schedules["copy"] = dict(copy, sid="copy", scheduledAt="2026-12-02T18:15:00Z")
         self.repo.by_hank.add(1)
         with patch("social.mail.send_email", side_effect=OSError), self.assertRaises(OSError):
             self.tick(MONDAY)
         saved = json.loads((self.root / "state.json").read_text())
         self.assertEqual((saved["outbox"], len(saved["check"]["deleted"])), ([], 35))
         self.assertNotIn("copy", json.dumps(saved["check"]))
-        self.assertEqual(self.told()[0].count(" CT · "), 1)
+        self.assertEqual(self.told()[0].split("still shows")[1].count(" CT · "), 1)
 
     def test_a_calendar_that_cannot_be_read_gives_the_short_text_and_the_list_later(self):
         self.approved()
@@ -238,8 +239,10 @@ class Restored(Look):
         self.tick()
         self.assertEqual((len(self.web.sent), self.data["previews"][0]["state"]), (35, "outdated"))
         told = self.close()
-        # The three that were sent after the backup are exactly like the preview, and its week is closed.
-        self.assertEqual((self.deleted(told), self.web.schedules), ([35], {}))
+        # The Mini has no record of the three that were sent after the backup, so they are named and left to Hank.
+        self.assertEqual((self.deleted(told), len(self.web.schedules)), ([32], 3))
+        self.assertEqual(told[0].split("Deleted ")[0].count("  A3 · "), 3)
+        self.assertIn("or the Mini has no record of making them", told[0])
 
     def test_a_queued_email_of_the_backup_is_not_sent(self):
         self.tick()
@@ -517,7 +520,7 @@ class StillTrue(Look):
         self.unsent()
         self.comment("/approve " + self.code(1), issue=2)
         told = self.told(SUNDAY + timedelta(hours=5))
-        self.assertEqual(told[0].count(" CT · "), 35)
+        self.assertEqual((told[0].count(" CT · "), len(self.web.sent)), (0, 35))  # it comes before the new week is sent
         self.assertIn(f"{self.code(0)} was closed. Its approval schedules nothing more", told[0])
         self.assertNotIn("Nothing more of that week", told[0])
 

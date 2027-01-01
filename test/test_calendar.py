@@ -147,24 +147,22 @@ class Followed(Calendar):
         self.web.schedules |= {"twin": dict(twin, sid="twin"), "text": dict(text, sid="t"), "before": dict(before, sid="b")}
         self.tick(SUNDAY + timedelta(hours=2))
 
-    def test_the_second_one_goes_and_the_others_stay(self):
+    def test_the_minis_own_goes_and_every_one_made_by_hand_stays(self):
         for change in ("moved", "edited"):
             for how in ("label", "remove", "close"):
                 with self.subTest(change=change, how=how):
                     self.setUp()
                     self.changed(change)
-                    self.web.fail["DELETE", "/v2/schedules/twin"] = 503
+                    own = self.one(A2)
                     if how == "label":
                         self.web.labels["702"] = []
                     if how == "remove":
                         self.cli("remove", "photo", "102")
                     self.close(MONDAY) if how == "close" else self.tick(MONDAY)
-                    self.assertIn("twin", self.web.schedules)  # the original is gone, and this one is still known
-                    self.web.fail.clear()
                     self.tick(MONDAY + timedelta(minutes=15))
-                    kept = {"text", "before"}
-                    self.assertEqual(kept, set(self.web.schedules) & (kept | {"twin"}))
-                    self.assertEqual(len(self.web.schedules), 2 if how == "close" else 34)
+                    kept = {"text", "before", "twin"}
+                    self.assertEqual(kept, set(self.web.schedules) & (kept | {own}))
+                    self.assertEqual(len(self.web.schedules), 3 if how == "close" else 35)
 
 
 class OldAnswer(Calendar):
@@ -251,11 +249,11 @@ class OldAnswer(Calendar):
             self.tick(SUNDAY + timedelta(hours=hour))
         self.assertEqual((len(self.web.sent), self.sent_to(A2)), (35, 0))
 
-    def test_closing_takes_it_down_at_once(self):
+    def test_closing_leaves_it_to_hank_at_once(self):
         self.filled()
         self.tick(SUNDAY + timedelta(hours=1))
         self.assertEqual(self.statuses(A2), {})  # not sure yet
-        self.assertEqual((self.deleted(self.close()), self.web.schedules), ([28], {}))
+        self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([27], {"by hand"}))
 
     def test_one_without_the_photo_is_neither_sent_again_nor_deleted(self):
         self.tick()
@@ -265,7 +263,7 @@ class OldAnswer(Calendar):
         for minutes in (15, 75):
             self.tick(SUNDAY + timedelta(minutes=minutes))
         self.assertEqual(len(self.web.sent), 34)
-        self.assertIn("Not scheduled: A2 · Facebook Page · another post with its words", str(self.mail))
+        self.assertIn("Filled by you: A2 · Facebook Page · a post is there already", str(self.mail))
         self.close()
         self.assertEqual(set(self.web.schedules), {"by hand"})
 
@@ -419,7 +417,8 @@ class Unfinished(Calendar):
                 self.assertEqual(len(self.web.schedules), 1 if how == "close" else 33)
                 self.assertEqual(self.data["posts"].get(A2, {}).get("status"), "scheduled")  # nothing else is concluded
                 self.tick(MONDAY + timedelta(minutes=15))
-                self.assertEqual(len(self.web.schedules), 0 if how == "close" else 33)
+                self.assertEqual(len(self.web.schedules), 1 if how == "close" else 33)
+                self.assertIn("by hand", self.web.schedules)
 
     def of_photo(self, job):
         media = {row["media"] for row in self.data["posts"].values() if row["project"] == job}
@@ -443,7 +442,7 @@ class ByHand(Calendar):
     def approve(self):
         self.comment("/approve " + self.code())
 
-    def test_a_withdrawn_photo_goes_at_every_stage(self):
+    def test_a_withdrawn_photo_is_named_at_every_stage(self):
         for stage in ("before the approval", "waiting", "counted", "new preview"):
             with self.subTest(stage=stage):
                 self.setUp()
@@ -457,10 +456,16 @@ class ByHand(Calendar):
                     self.cli("new-preview")
                 self.web.labels["702"] = []
                 self.hour(3)
-                self.assertNotIn("by hand", self.web.schedules)
-                self.assertIn("CompanyCam photo 102 from job 702", self.checks()[-1])
+                self.assertIn("by hand", self.web.schedules)
+                first = next(m for m in self.mail if m[1].endswith("open Blotato's calendar now"))
+                whole = self.checks()[-1]
+                self.assertEqual(first[1], "1 post still waits · Stay Eden + Acacia Roofing · open Blotato's calendar now")
+                for text in (first[2], whole):
+                    self.assertTrue(text.startswith("These posts were made by hand"))
+                    self.assertIn("  A2 · Tue Dec 01, 12:15 PM CT · Acacia Roofing · Facebook Page", text.split("Deleted ")[0])
+                self.assertIn("CompanyCam photo 102 from job 702", whole)
 
-    def test_closing_the_week_takes_it_down_only_if_it_still_matches(self):
+    def test_closing_the_week_names_it_if_it_is_still_in_the_slot(self):
         for change in (None, "words", "photo", "time"):
             with self.subTest(change=change):
                 self.setUp()
@@ -473,11 +478,19 @@ class ByHand(Calendar):
                     self.own["mediaUrls"] = []
                 elif change == "time":
                     self.move("by hand", "2026-12-01T18:16:00Z")
-                self.close(SUNDAY + timedelta(hours=3))
-                self.assertEqual(set(self.web.schedules), {"by hand"} if change else set())
+                told = self.close(SUNDAY + timedelta(hours=3))
+                self.assertEqual(set(self.web.schedules), {"by hand"})
+                self.assertIn("  A2 · Tue Dec 01, ", told[0].split("Deleted ")[0])  # its time or its words are still the slot's
 
-    def test_an_edited_one_no_longer_fills_the_slot(self):
+    def test_any_post_at_that_time_fills_the_slot_and_elsewhere_only_its_words_do(self):
         self.own.update(text="Our office is closed on Tuesday.", mediaUrls=[])
+        self.approve()
+        for hours in (1, 1.5, 2):
+            self.hour(hours)
+        self.assertEqual((self.statuses(A2), len(self.web.sent)), ({A2: "hand"}, 34))
+        self.setUp()
+        self.own.update(text="Our office is closed on Tuesday.", mediaUrls=[])
+        self.move("by hand", "2026-12-01T18:16:00Z")
         self.approve()
         for hours in (1, 1.5, 2):
             self.hour(hours)
@@ -501,6 +514,8 @@ class ByHand(Calendar):
         self.hour(1)
         self.web.labels["702"] = []
         self.hour(1.25)
+        self.assertIn("A2 · Tue Dec 01", self.checks()[0].split("Deleted ")[0])
+        self.hour(2)
         self.assertEqual(self.data["previews"][0]["state"], "done")
         self.assertIn("Acacia Roofing · week of 2026-11-30 was handed to Blotato", self.subjects())
 
@@ -530,12 +545,12 @@ class ByHand(Calendar):
         self.assertNotEqual(self.data["posts"][A2]["schedule"], "by hand")
 
     def test_of_two_alike_without_a_photo_neither_becomes_the_minis(self):
-        row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words", status="uncertain")
+        row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words")
         posts = [Waiting(i, "facebook", "page", row["time"], set(), "Words") for i in ("one", "two")]
-        for count, status in ((2, "uncertain"), (1, "scheduled")):
-            data = dict(self.data, posts={A2: dict(row)}, shown={})
+        for count, status, found in ((2, "scheduled", None), (1, "scheduled", "one"), (1, "uncertain", None)):
+            data = dict(self.data, posts={A2: dict(row, status=status)}, shown={})
             claim(data, posts[:count], SUNDAY)
-            self.assertEqual(data["posts"][A2]["status"], status)
+            self.assertEqual(data["posts"][A2].get("schedule"), found)
 
     def test_a_new_preview_offers_the_slot_again(self):
         self.approve()

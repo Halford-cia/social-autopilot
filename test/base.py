@@ -341,7 +341,7 @@ class Mini(Case):
 
     def checks(self):
         """The messages after a closing or a withdrawal."""
-        return [m[2] for m in self.mail if m[1] == "Stay Eden + Acacia Roofing · open Blotato's calendar and check both brands"]
+        return [m[2] for m in self.mail if m[1].endswith("Stay Eden + Acacia Roofing · open Blotato's calendar and check both brands")]
 
     def statuses(self, prefix=""):
         return {k: r["status"] for k, r in self.data["posts"].items() if k.startswith(prefix)}

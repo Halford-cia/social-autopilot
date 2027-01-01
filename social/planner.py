@@ -28,10 +28,14 @@ def account(platform, target):
     return f"{platform} {place(target)}"
 
 
-def named(slot):
-    """The brand and post number of a ledger row or slot (brand/date…), as Hank knows it: Acacia Roofing A2."""
+def number(slot):
+    """The post number of a ledger row or slot (brand/date…), as Hank knows it: A2."""
     brand, day = slot.split("/")[:2]
-    return f"{BRANDS[brand]} {PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
+    return f"{PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
+
+
+def named(slot):
+    return f"{BRANDS[slot.split('/')[0]]} {number(slot)}"
 
 
 def slots(brand, start):
@@ -151,9 +155,9 @@ def render(batches, earlier=()):
         "nothing. To change the words or time of one post, or to delete it, use Blotato's calendar.",
         "",
         "**To stop the week, close this issue.** At the Mini's next check, nothing more of this week is scheduled, and "
-        "the Mini deletes the posts it made for it: both brands, also from an earlier preview. One email then lists every "
-        "post that Blotato still shows. In any case, open Blotato's calendar and check both brands yourself: the Mini "
-        "can miss a post. If no email comes within 30 minutes, delete the posts there. "
+        "the Mini deletes the posts it made for it: both brands, also from an earlier preview. It never deletes a post you "
+        "made by hand. One email then lists every post that Blotato still shows. In any case, open Blotato's calendar and "
+        "check both brands yourself: the Mini can miss a post. If no email comes within 30 minutes, delete the posts there. "
         "Leave the issue open as long as the posts should go out. Editing its text stops nothing, but an edited preview "
         "cannot be approved any more. For another version, ask for a new preview.",
         "",

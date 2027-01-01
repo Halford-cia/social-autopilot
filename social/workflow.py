@@ -4,8 +4,9 @@ import re
 from datetime import datetime
 
 from .api import RemoteError
+from .media import photo_ref
 from .planner import CT, caption, verify_copy
-from .sweep import LEAD, alike, had, known, monday, origin, present, slot, words
+from .sweep import LEAD, every, had, monday, origin, present, slot, when, words
 
 # Google Business Profile: stay under 25 posts per location per day, counting everything in Blotato.
 GBP_DAILY_MAX = 24
@@ -72,12 +73,12 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
     """Hand one approved brand week to Blotato as scheduled posts. True once every post is settled, False if the rest waits
     for the next cycle.
 
-    current: destinations Blotato reports now. recheck(photo): "ok" | "held" | "retry" for the photo
-    and, for Acacia, the customer's permission. photo(sha): the approved JPEG kept on the Mini.
-    gbp_count(date): posts the Google location already has that day. look(): reads the calendar for each post number. It can
-    take minutes, so go() (is the week's issue still open?), the photo and the clock are asked after it, before each send.
-    sweep(): a photo is gone, so its other posts come down now. start: when the week was approved. A slot that another post
-    fills, or may fill, is not sent. Each post is claimed in the ledger first, so an unknown outcome is never sent twice.
+    current: destinations Blotato reports now. recheck(photo): "ok" | "held" | "retry". photo(sha): the approved JPEG kept on
+    the Mini. gbp_count(date): posts the Google location already has that day. look(): reads the calendar for each post number.
+    It can take minutes, so go() (is the week's issue still open?), the photo and the clock are asked after it, before each
+    send. sweep(photo): it is gone, so its other posts come down now. start: when the week was approved. A slot is not sent if
+    any other post waits, or may wait, on that account at that time, or has its words or photo in that week. Each post is
+    claimed in the ledger first, so an unknown outcome is never sent twice.
     """
     verify_copy(batch)
     brand, data, posts, uploads, settled = batch["brand"], store.data, store.data["posts"], store.data["uploads"], True
@@ -91,11 +92,11 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
         nonlocal settled
         post = slot(batch, day, platform)
         sure, here, gone = had(data, post["to"], monday(day["time"]), clock(), start)
-        mine, late = {words(post["text"]), post.get("sha")}, datetime.fromisoformat(day["time"]) - clock() < LEAD
+        due = datetime.fromisoformat(day["time"])
+        mine, late = {due, words(post["text"]), post.get("sha")}, due - clock() < LEAD
         if mine & (sure | here | gone if late else sure):
-            index = known(data)
-            if any(key == found for other in present(data) for found, _ in alike(index, other)):
-                settle(key, day, "hand")
+            if any(other.place == post["to"] and when(other) == due for other in present(data)):
+                settle(key, day, "hand", to=post["to"], text=post["text"])
             else:
                 settle(key, day, "held", reason="another post with its words or photo is or was on that account in the same "
                        "week, so it may be public already. Look there")
@@ -117,7 +118,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 if key not in posts:
                     settle(key, day, "held", reason="its photo was withdrawn or changed. If the customer withdrew, "
                            "open Blotato's calendar and check both brands: a post made by hand can carry it too")
-            settled &= sweep()
+            settled &= sweep(photo_ref(day["photo"]["source"]))
         return verdict == "ok"
 
     for day in batch["days"]:
@@ -182,8 +183,8 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 raise
             row = posts[key]
             row["id"] = result.get("postSubmissionId")
-            when = result.get("scheduledTime")
-            if row["id"] and when and datetime.fromisoformat(when) == due:
+            at = result.get("scheduledTime")
+            if row["id"] and at and datetime.fromisoformat(at) == due:
                 row["status"] = "scheduled"
             store.save()
     return settled
@@ -191,8 +192,6 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
 
 def close_out(batch, store):
     """The week is over: whatever was still waiting was missed."""
-    for day in batch["days"]:
-        for platform in day["platforms"]:
-            key = f"{batch['brand']}/{day['time'][:10]}/{platform}"
-            store.data["posts"].setdefault(key, dict(status="missed", due=day["time"], time=day["time"]))
+    for day, _, what in every(batch):
+        store.data["posts"].setdefault(what["key"], dict(status="missed", due=day["time"], time=day["time"]))
     store.save()
