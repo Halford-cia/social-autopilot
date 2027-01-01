@@ -6,7 +6,7 @@ from datetime import datetime
 from .api import RemoteError
 from .media import photo_ref
 from .planner import CT, caption, verify_copy
-from .sweep import LEAD, every, had, monday, origin, present, slot, when, words
+from .sweep import LEAD, every, had, monday, origin, slot, there, words
 
 # Google Business Profile: stay under 25 posts per location per day, counting everything in Blotato.
 GBP_DAILY_MAX = 24
@@ -69,9 +69,21 @@ def post_body(batch, day, platform, media):
     }
 
 
+def occupied(data, post, now, start):
+    """Is this slot taken, as the calendar was last seen? {}: no. None: not sure yet. Otherwise what happened to it."""
+    sure, here, gone = had(data, post["to"], monday(post["time"]), now, start)
+    due = datetime.fromisoformat(post["time"])
+    mine, late = {due, words(post["text"]), post.get("sha")}, due - now < LEAD
+    if mine & (sure | here | gone if late else sure):
+        return dict(status="hand", to=post["to"], text=post["text"]) if there(data, post) else dict(
+            status="held", reason="another post with its words or photo is or was on that account in the same week, so it may be "
+            "public already. Look there")
+    return dict(status="missed") if late else None if mine & (here | gone) else {}
+
+
 def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_count, look, go, sweep, start):
-    """Hand one approved brand week to Blotato as scheduled posts. True once every post is settled, False if the rest waits
-    for the next cycle.
+    """Hand one approved brand week to Blotato as scheduled posts. True once every post is sent or can not be, False if the rest
+    waits for the next cycle. A slot that another post took, or whose time has passed, is settled when Hank is told.
 
     current: destinations Blotato reports now. recheck(photo): "ok" | "held" | "retry". photo(sha): the approved JPEG kept on
     the Mini. gbp_count(date): posts the Google location already has that day. look(): reads the calendar for each post number.
@@ -87,26 +99,12 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
         posts[key] = dict(dict(status=status, due=day["time"], time=day["time"]), **more)
         store.save()
 
-    def free(key, day, platform):
-        """Is this slot still the Mini's to fill? If not it is settled, or it waits until the calendar is sure."""
+    def free(day, platform):
+        """Is this slot still the Mini's to fill?"""
         nonlocal settled
-        post = slot(batch, day, platform)
-        sure, here, gone = had(data, post["to"], monday(day["time"]), clock(), start)
-        due = datetime.fromisoformat(day["time"])
-        mine, late = {due, words(post["text"]), post.get("sha")}, due - clock() < LEAD
-        if mine & (sure | here | gone if late else sure):
-            if any(other.place == post["to"] and when(other) == due for other in present(data)):
-                settle(key, day, "hand", to=post["to"], text=post["text"])
-            else:
-                settle(key, day, "held", reason="another post with its words or photo is or was on that account in the same "
-                       "week, so it may be public already. Look there")
-        elif late:
-            settle(key, day, "missed")
-        elif mine & (here | gone):
-            settled = False
-        else:
-            return True
-        return False
+        row = occupied(data, slot(batch, day, platform), clock(), start)
+        settled = settled and row is not None
+        return row == {}
 
     def allowed(ready, day):
         nonlocal settled
@@ -130,7 +128,7 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 continue
             if day["id"] in dropped:
                 settle(key, day, "dropped")
-            elif not free(key, day, platform):
+            elif not free(day, platform):
                 continue
             elif platform not in current:
                 settled = False  # Blotato does not show the account now; try again until the slot
@@ -159,14 +157,13 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
         if data["conflict"]:
             return False
         for key, platform in ready:
-            if not free(key, day, platform):
+            if not free(day, platform):
                 continue
             if not allowed(ready, day):
                 break
             if not go():
                 return False
             if due - clock() < LEAD:  # the upload, the calendar or an earlier post took too long
-                settle(key, day, "missed")
                 continue
             about = origins | {part: slot(batch, day, platform)[part] for part in ("to", "text")}
             try:
@@ -186,12 +183,6 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             at = result.get("scheduledTime")
             if row["id"] and at and datetime.fromisoformat(at) == due:
                 row["status"] = "scheduled"
+                store.sent.add(key)
             store.save()
     return settled
-
-
-def close_out(batch, store):
-    """The week is over: whatever was still waiting was missed."""
-    for day, _, what in every(batch):
-        store.data["posts"].setdefault(what["key"], dict(status="missed", due=day["time"], time=day["time"]))
-    store.save()

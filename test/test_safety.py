@@ -251,7 +251,8 @@ class Withdrawn(CommandLine):
         self.now = MONDAY
         self.web.fail = {("GET", "/v2/schedules"): 503, ("DELETE", "/v2/schedules"): 503}
         code, text = self.cli("remove", self.code(), "A4")
-        self.assertEqual((code, text.split("\n")[1:]), (1, ["The Mini could not finish. Open Blotato's calendar and check both brands."]))
+        self.assertEqual((code, text.count(" · COULD NOT DELETE · last seen "), text.split("\n")[-1]), (
+            1, 3, "The Mini could not finish. Open Blotato's calendar and check both brands. More may wait there than is named here."))
         self.web.fail = {("DELETE", "/v2/schedules"): 503}
         text = self.cli("remove", self.code(), "A4")[1]
         self.assertIn("Deleted 0 posts.", text)

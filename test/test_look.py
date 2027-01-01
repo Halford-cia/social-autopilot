@@ -527,7 +527,7 @@ class StillTrue(Look):
     def test_emails_of_an_older_version_are_dropped_and_a_fresh_list_comes(self):
         self.approved()
         self.data["outbox"] = [dict(subject="old", body="Nothing was waiting in Blotato.")]
-        del self.data["check"]["unsent"], self.data["check"]["refused"]
+        del self.data["check"]["unsent"], self.data["refused"]
         self.save()
         told = self.told(MONDAY)
         self.assertEqual((len(self.mail), told[0].count(" CT · ")), (1, 35))

@@ -13,7 +13,7 @@ from .issues import Issues
 from .media import job_photos, one_photo
 from .planner import BRANDS, CT, FEEDS, LABELS, place
 from .runtime import Cycle, State, check_destinations, read_settings, request_preview, start_clean
-from .sweep import CLI, LOOK, UNFINISHED, Unclear, few, find_photos, listed, message, name, remove, told, waiting
+from .sweep import CLI, LOOK, Unclear, few, find_photos, listed, message, name, remove, told, waiting
 
 DATA = Path.home() / "Library/Application Support/social-autopilot"
 CONFIG = DATA / "config.json"
@@ -58,7 +58,7 @@ def yes(question):
 
 def show(store, api):
     """Print the same message the timer emails, from the calendar as it is now."""
-    whole, _, text = message(store, api)
+    whole, _, text = message(store, api, now())
     print(text)
     told(store, now(), whole, screen=True)
     return int(not whole)
@@ -91,8 +91,8 @@ def remove_photo(what, post, api):
     with State(ledger) as store:
         try:
             remove(store, api, now, photos)
-        except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on, and the message below says to look
-            print(UNFINISHED)
+        except Exception:  # noqa: BLE001 - it is saved, the next cycle goes on and emails, and this says to look
+            print(message(store, api, now())[2])
             return 1
         return show(store, api)
 

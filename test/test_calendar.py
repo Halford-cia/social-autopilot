@@ -8,7 +8,7 @@ from unittest.mock import patch
 from base import SUNDAY
 from test_known import A2, MONDAY, Known, at
 
-from social.sweep import Waiting, claim, read
+from social.sweep import Waiting, learn, read
 from social.workflow import post_body
 
 OTHER = "https://storage.example.invalid/second.jpg"
@@ -547,9 +547,9 @@ class ByHand(Calendar):
     def test_of_two_alike_without_a_photo_neither_becomes_the_minis(self):
         row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words")
         posts = [Waiting(i, "facebook", "page", row["time"], set(), "Words") for i in ("one", "two")]
-        for count, status, found in ((2, "scheduled", None), (1, "scheduled", "one"), (1, "uncertain", None)):
-            data = dict(self.data, posts={A2: dict(row, status=status)}, shown={})
-            claim(data, posts[:count], SUNDAY)
+        for count, sent, found in ((2, {A2}, None), (1, {A2}, "one"), (1, (), None)):  # sent: every answer since then came
+            data = dict(self.data, posts={A2: dict(row, status="scheduled")}, shown={})
+            learn(data, posts[:count], SUNDAY, sent)
             self.assertEqual(data["posts"][A2].get("schedule"), found)
 
     def test_a_new_preview_offers_the_slot_again(self):
@@ -601,7 +601,8 @@ class HandOver(Calendar):
 
     def test_one_deleted_while_the_pages_came_in_is_not_learned_again(self):
         post = Waiting("one", "facebook", "page", "2026-12-01T18:15:00+00:00", set(), "Words")
-        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, conflict=""), save=lambda: None)
+        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, conflict="", refused=[]), sent=set(),
+                                save=lambda: None)
 
         def waiting(_):
             store.data["erased"]["one"] = post.time

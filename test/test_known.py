@@ -8,6 +8,8 @@ from unittest.mock import patch
 from base import SUNDAY
 from test_safety import CommandLine
 
+from social import runtime, sweep
+from social.api import Blotato
 from social.planner import CT
 from social.workflow import post_body
 
@@ -480,32 +482,58 @@ class IdNotSeen(Known):
         self.assertEqual(self.unseen, {f"acacia/2026-12-06/{p}" for p in ("facebook", "googlebusiness")})  # the last ones
         self.blind = False
 
-    def test_the_next_cycle_finds_the_ids(self):
-        self.tick()
-        self.tick()
+    def test_the_next_cycle_takes_nothing_for_its_own_and_hank_gets_the_candidates(self):
+        """C466: by then another post can look the same. The slot is filled, and nothing is sent or deleted on a guess."""
+        for _ in range(3):
+            self.tick(self.now + timedelta(minutes=15))
         self.assertEqual(len(self.web.schedules), 28)
-        self.assertEqual({k: r["schedule"] for k, r in self.data["posts"].items()},
-                         {k: self.one(k) for k in self.data["posts"]})
+        self.assertEqual({k for k, r in self.data["posts"].items() if "schedule" not in r}, self.unseen)
+        told = next(m[2] for m in self.mail if m[1].startswith("Acacia Roofing") and "was handed" in m[1])
+        self.assertIn("A7 · Facebook Page · UNKNOWN: look for it", told)
+        self.assertEqual(told.count("  Sun Dec 06, 12:15 PM CT · Acacia Roofing · "), 2)
+        self.assertIn("Acacia Roofing: 14 posts were handed to Blotato.", told)
 
-    def test_a_post_moved_meanwhile_is_left_to_hank_and_one_at_the_time_sent_is_ours(self):
-        """Hank moved the post before its ID was read, and a copy may stand at the time the Mini sent. Blotato confirmed the
-        post, so the only new one like it is the Mini's."""
-        for copied in (True, False):
-            with self.subTest(copied=copied):
-                if not copied:
+    def test_one_missing_answer_is_enough(self):
+        """A later answer of the same cycle proves nothing either: Hank can have made a post like it in between."""
+        with runtime.State(self.root) as store:
+            store.sent.add("acacia/2026-12-06/facebook")
+            self.blind = True
+            with self.assertRaises(Exception):
+                sweep.read(store, Blotato("k"), lambda: self.now)
+            self.blind = False
+            sweep.read(store, Blotato("k"), lambda: self.now)
+            self.assertNotIn("schedule", store.data["posts"]["acacia/2026-12-06/facebook"])
+
+    def test_a_candidate_that_was_moved_to_the_next_week_is_named(self):
+        own = self.one("acacia/2026-12-06/facebook")
+        self.move(own, "2026-12-08T22:00:00Z")
+        self.tick()
+        told = self.close()
+        self.assertIn(own, self.web.schedules)
+        self.assertRegex(told[0].split("Deleted ")[0], r"  A7 · Tue Dec 08, 04:00 PM CT · .* UNKNOWN")
+
+    def test_closing_the_week_names_every_candidate_and_deletes_none(self):
+        """C466: Hank moved the Mini's post and put its words into the slot himself. The Mini deleted his."""
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                if changed:
                     self.setUp()
-                key = "acacia/2026-12-06/facebook"
-                own = self.one(key)
-                if copied:  # listed first, as it is the earlier one
-                    copy = dict(self.web.schedules[own], sid="copy")
-                    self.web.schedules = {"copy": copy} | self.web.schedules
+                own = self.one("acacia/2026-12-06/facebook")
+                other = {i for i, s in self.web.schedules.items() if s["draft"]["accountId"].startswith("acacia-googlebusiness")
+                         and s["scheduledAt"].startswith("2026-12-06")}
+                self.web.schedules["by hand"] = json.loads(json.dumps(self.web.schedules[own])) | {"sid": "by hand"}
                 self.move(own, "2026-12-05T22:00:00Z")
                 self.tick()
+                if changed:
+                    self.web.schedules["by hand"]["draft"]["content"]["text"] = "Office hours on Monday are 9 to 5."
+                    self.tick()
                 told = self.close()
-                self.assertEqual(set(self.web.schedules), {own})
-                self.assertEqual(self.deleted(told), [27 + copied])
-                self.assertEqual(told[0].split("still shows")[1].count(" CT · "), 1)
-                self.assertIn("A7 · Sat Dec 05, 04:00 PM CT · ", told[0].split("Deleted ")[0])
+                self.assertEqual((set(self.web.schedules), self.deleted(told)), ({own, "by hand"} | other, [26]))
+                top = told[0].split("Deleted ")[0]
+                self.assertEqual(top.count("UNKNOWN: it may be the Mini's own"), 3)
+                for time in ("Sat Dec 05, 04:00 PM", "Sun Dec 06, 12:15 PM"):
+                    self.assertIn(f"  A7 · {time} CT · Acacia Roofing · Facebook Page · no photo", top)
+                self.assertTrue(any(m[1].startswith("3 posts still wait · ") for m in self.mail))
 
 
 class LostReply(Known):
