@@ -1,9 +1,9 @@
-"""C471 and C489: random orders of what Hank, the office and the services do in one week. Who made each post is known here from
-the simulated Blotato itself, never from the ledger.
+"""C471, C489 and C499: random orders of what Hank, the office and the services do in one week. Who made each post is
+known here from the simulated Blotato itself, never from the ledger.
 
 After every check: only what was the Mini's at that moment was deleted, and only for a closing or a withdrawal. What must go is
-gone or, if Blotato refused, named, and a second email follows if it goes out. Each photo that a post may wait with was asked
-about. Every other waiting post of a closed, withdrawn or removed slot was named, also at least 30 minutes before its time. No
+gone or, if Blotato refused or did not find it, named, and a second email follows if it goes out. Each photo that a post may
+wait with was asked about. Every other waiting post of a closed, withdrawn or removed slot was named, also at least 30 minutes before its time. No
 email names a post that the newest answer no longer shows."""
 
 import json
@@ -159,6 +159,8 @@ class Orders(Calendar):
         # heard: the posts that an email named. named: when one first did so as the post is now, which the last hours must do.
         self.known, self.named, self.heard, self.owed = {}, {}, set(), set()
         self.cut = self.down = self.refusing = 0
+        self.answer, self.timed_out = 503, set()  # how deletes fail. None: no answer, and then "not found"
+        self.old, self.olds = {}, set()  # what the next answer still shows of a copy that he has just changed
         # refused: posts that must go and that the Mini could not delete. due: those of them that went out, as an email must
         # name them. public: what the emails named. lately: what the last two checks were shown, with the photos behind it.
         self.refused, self.owing, self.public, self.seen, self.lately = set(), Counter(), Counter(), set(), {}
@@ -184,7 +186,7 @@ class Orders(Calendar):
             if dice.random() < .8:
                 self.check()
         self.cut = self.down = 0
-        self.refusing = dice.choice((0, 999))
+        self.refusing, self.answer = dice.choice((0, 999)), dice.choice((503, 404, None))
         self.check()
         self.until(SUNDAY + timedelta(days=8))
         self.assertEqual(self.owing - self.public, Counter(), ("went out, and no second email", self.log))
@@ -246,7 +248,11 @@ class Orders(Calendar):
                 if not self.must_go(i):
                     self.wrong.append(("deleted, and not the Mini's or for no reason", i, self.shape(i)))
                 if self.refusing:
-                    raise HTTPError("https://example.invalid", 503, "mock", {}, None)
+                    if not self.answer and i not in self.timed_out:
+                        self.timed_out.add(i)
+                        raise TimeoutError
+                    self.timed_out.discard(i)
+                    raise HTTPError("https://example.invalid", self.answer or 404, "mock", {}, None)
                 self.known.pop(i, None)
         if (method, path) == ("GET", "/v2/schedules"):
             start = int(query.get("cursor", 0))
@@ -258,10 +264,14 @@ class Orders(Calendar):
                     raise HTTPError("https://example.invalid", 503, "mock", {}, None)
                 return dict(items=[], count="99")
             kept = self.web.schedules
-            self.web.schedules = {i: s for i, s in kept.items() if i not in self.lost and self.late.get(i, self.now) <= self.now}
+            self.web.schedules = {i: self.old.get(i, s) for i, s in kept.items()
+                                  if i not in self.lost and self.late.get(i, self.now) <= self.now}
             try:
                 page = self.blotato(method, path, query, body)
                 self.served |= {item["id"] for item in page["items"]}
+                page = deepcopy(page)
+                for item in page["items"]:
+                    self.old.pop(item["id"], None)
                 return page
             finally:
                 self.web.schedules = kept
@@ -307,7 +317,7 @@ class Orders(Calendar):
                                body.split("They may be public")[1].split("\n\n")[0].splitlines()[1:])
         for line in body.splitlines():
             if LISTED.search(line):
-                if not any(shape in line for shape in self.known.values()):
+                if not any(shape in line for shape in [*self.known.values(), *self.olds]):
                     self.wrong.append(("an email names what is known to be gone", line))
                 for i, shape in self.known.items():
                     if shape in line:
@@ -407,11 +417,15 @@ class Orders(Calendar):
                 self.web.schedules[i]["scheduledAt"] = self.some_time()
 
     def take_over(self):
-        """Hank makes a copy that the Mini has seen his own, and at once takes that photo out."""
+        """Hank makes a copy that the Mini has seen his own, and takes that photo out. One answer can still be old."""
         self.copy()
         self.check()
         if copies := [i for i in self.web.schedules if i.startswith("copy") and self.due(i) > self.now + timedelta(minutes=20)]:
             self.made, days = self.made + 1, self.addresses(copies[-1])
+            self.now += timedelta(minutes=1)
+            if self.dice.random() < .5:
+                self.old[copies[-1]] = deepcopy(self.web.schedules[copies[-1]])
+                self.olds.add(self.shape(copies[-1]))
             self.web.schedules[copies[-1]]["draft"]["content"].update(
                 text=f"His own {self.made}", mediaUrls=[f"https://storage.example.invalid/own-{self.made}.jpg"])
             for day in days:
@@ -466,5 +480,6 @@ class Orders(Calendar):
         self.down = self.dice.randint(1, 3)
 
     def refuse(self):
-        """Blotato deletes nothing for some checks."""
+        """Blotato deletes nothing for some checks: it refuses, says "not found", or does not answer first."""
         self.refusing = self.dice.choice((1, 3, 999))
+        self.answer = self.dice.choice((503, 404, None))

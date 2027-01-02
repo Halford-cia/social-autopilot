@@ -24,8 +24,8 @@ from .planner import (
 )
 from .sources import check, refresh_repo
 from .sweep import (
-    CLI, FINAL, LEAD, LOOK, OPEN, OURS, OWN, UNKNOWN, ahead, clock_time, every, had, headline, listed, message, monday, name, origin,
-    ours, owner, read, recent, refusals, slots, sweep, taken_out, there, today, told, unknown, untold, when, words,
+    CLI, FINAL, LEAD, LOOK, OPEN, OURS, OWN, UNKNOWN, ahead, clock_time, every, finished, had, headline, listed, message, monday,
+    name, origin, ours, owner, read, recent, refusals, slots, sweep, taken_out, there, today, told, unknown, untold, when, words,
 )
 from .workflow import BadApproval, approval, occupied, schedule
 from .writing import write_week
@@ -49,7 +49,8 @@ LEDGER = {
     "start": "",  # after that: the Monday of the first week that is offered again
     "shown": {},  # every post that waited in the calendar, at each time and with each wording, when it was first and last
     # "seen", and since when it is "gone". Every warning, every free slot and every delete is worked out from this one list
-    "refused": [],  # Blotato's ID of each post on it that could not be deleted
+    "refused": {},  # Blotato's ID of each post on it that is not deleted for certain: why. refused, missing, lost: see
+    # `delete`. unread: the Mini could not look at it first. changed: two looks did not agree, until Hank is told
     "erased": {},  # Blotato's ID of each post that was deleted: its time|the upload, if the ID was proved
     "conflict": "",  # since when Blotato shows such a post again
     "doubt": [],  # posts that the last answer shows with a photo of the Mini, and the one before without one
@@ -93,6 +94,8 @@ class State:
             saved = json.loads(self.file.read_text()) if self.file.exists() else {}
             fresh = json.loads(json.dumps(LEDGER))
             self.data = fresh | saved | {"check": fresh["check"] | saved.get("check", {})}
+            if isinstance(self.data["refused"], list):  # an earlier version did not keep why
+                self.data["refused"] = dict.fromkeys(self.data["refused"], "refused")
             for row in self.data["posts"].values():  # an earlier version kept these only in the row
                 row.setdefault("time", row.get("due"))
                 if row.get("media"):
@@ -331,15 +334,18 @@ class Cycle:
     def early(self, now=False):
         """The first email: at once if Hank must delete a post he made by hand, or if this check is slow."""
         data, clock = self.store.data, self.clock()
-        done = len(data["check"]["deleted"] + data["check"]["late"] + refusals(data, clock))
-        if not self.mute and (untold(data, clock) or (now or clock - self.began >= SLOW) and done > self.sent):
-            self.sent = done
+
+        def news():
+            return len(data["check"]["deleted"] + data["check"]["late"] + refusals(data, clock))
+
+        if not self.mute and (untold(data, clock) or (now or clock - self.began >= SLOW) and news() > self.sent):
             _, count, text = message(self.store, self.api, self.clock, True)
             self.mute = True  # what must go is deleted whatever Mail does, and the end of the cycle tries again
             with suppress(Exception):
                 mail.send_email(self.mailbox, headline(count, "open Blotato's calendar now"), text)
                 told(self.store, clock, done=False)
                 self.mute = False
+            self.sent = news()  # without what this email named
 
     def run(self):
         forget_daily(self.store)
@@ -412,7 +418,7 @@ class Cycle:
         pressing = untold(data, now, timedelta() if self.reminded else FINAL)
         if not (pressing or any(check.values())):
             return
-        once = today(now, "/".join(["look", *check["weeks"], *check["photos"], *check["public"]]))
+        once = today(now, "/".join(["look", *check["weeks"], *check["photos"], *check["public"], *finished(data)]))
         whole, count, text = message(self.store, self.api, self.clock)
         if whole or pressing or once not in data["mailed"]:
             mail.send_email(self.mailbox, headline(count, "open" + LOOK.removeprefix("Open")), text)
@@ -738,8 +744,9 @@ class Cycle:
         for media, what in ((False, "ONLY YOU can delete these, by hand in Blotato's calendar. The Mini sent them without a photo, so "
                              "nothing proves which entry each one is. It deletes none, also not when you close the week, and "
                              "whatever the entry shows by then:"),
-                            (True, "Not recognised in Blotato's calendar yet. The Mini deletes such a post only while it shows the "
-                             "Mini's photo, and otherwise only you can:")):
+                            (True, "Not recognised in Blotato's calendar yet. The Mini can still learn which entry one of these is, "
+                             "and can then delete it whatever it shows. Until then it deletes one only while it shows the Mini's "
+                             "photo, and otherwise only you can:")):
             if found := [f"  {number(key)} · {LABELS[key.split('/')[2]]} · sent for {clock_time(row['due'])} · "
                          + (EARLIER["uncertain"] if row["status"] == "uncertain" else "handed to Blotato, UNKNOWN which entry it is")
                          for key, row in rows.items() if bool(row.get("media")) is media]:
@@ -794,7 +801,10 @@ class Cycle:
         lines += self.unproved(own)
         if earlier := self.earlier(preview["week"], [brand], own):
             lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
-        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com", self.stop_line(preview["week"])]
+        lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com",
+                  "Changing the picture or the words does not protect a post that the Mini made: if you close the week, or its photo "
+                  "is withdrawn, the Mini can still delete it. For anything you want to keep, make a separate new post, not a copy.",
+                  self.stop_line(preview["week"])]
         if numbers := [n for n in sorted(preview["photos"]) if n.startswith(PREFIX[brand])]:
             lines.append(f"To take out a photo, for example {numbers[0]}, run this on the Mini: "
                          f"{CLI} remove {preview['code']} {numbers[0]}")

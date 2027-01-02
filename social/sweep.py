@@ -250,8 +250,15 @@ def untold(data, now, final=None):
 
 
 def refusals(data, now):
-    """The waiting posts that Blotato did not delete and that Hank has not heard of today."""
-    return [post for post in ahead(data, now) if post.id in data["refused"] and pressing(data, now, post)]
+    """The waiting posts that are not deleted and that Hank has not heard of today, and any that changed."""
+    return [post for post in ahead(data, now) if post.id in data["refused"]
+            and (data["refused"][post.id] == "changed" or pressing(data, now, post))]
+
+
+def finished(data):
+    """The times of the posts that are deleted now, and that an earlier email said still waited."""
+    return sorted({data["erased"][i].partition("|")[0] for i in data["check"]["deleted"]
+                   if i in data["erased"] and "named/" + i in data["mailed"]})
 
 
 def monday(stamp):
@@ -341,31 +348,42 @@ def learn(data, calendar, now, whole=True):
             entry["gone"] = entry["gone"] or stamp
     if whole:
         data["erased"] = {i: what for i, what in data["erased"].items() if not past(what.partition("|")[0], now)}
-        data["refused"] = [i for i in data["refused"] if i in here]
+        data["refused"] = {i: held for i, held in data["refused"].items() if i in here}
 
 
 def delete(api, i):
-    """True: it is deleted. False: it is not. None: it does not wait there. A lost answer is asked for once more, and "not
-    found" then means that the first delete worked."""
+    """What became of it. Only "deleted" is certain. "missing": Blotato did not find it, which proves nothing while the calendar
+    shows it. "lost": the same, right after a delete that got no answer, so that one probably worked."""
     for again in (False, True):
         try:
             api.delete("/schedules/" + quote(i, safe=""))
-            return True
+            return "deleted"
         except Exception as exc:  # noqa: BLE001 - also a missing key: the photos of the other posts are still checked
             if status := getattr(exc, "status", 0):
-                return (again or None) if status == 404 else False
-    return False
+                return "refused" if status != 404 else "lost" if again else "missing"
+    return "refused"
 
 
-def current(data, api, clock, post, why=()):
+def current(data, api, clock, post, why=(), began=None):
     """Is it still the Mini's right before its delete, and for one of these uploads? A proved ID needs no look. Any other post
-    is read again, or this raises `Incomplete`."""
-    if not proved(data, post.id):
-        post = next((w for w in waiting(api, post.id) if w.id == post.id), None)
-        if post and post.id not in data["erased"]:
+    must show the photo twice: in an answer since this check `began`, and in the one right before its delete. None: these two
+    do not agree. If it cannot be read, this raises `Incomplete`."""
+    def mine():
+        return any(not why or tie in why for tie in ours(data, post))
+
+    if proved(data, post.id):
+        return mine()
+    shown = not began or any(entry["id"] == post.id and datetime.fromisoformat(entry["seen"]) >= began
+                             for entry in data["shown"].values())
+    for _ in range(2 - shown):
+        if not (post := next((w for w in waiting(api, post.id) if w.id == post.id), None)):
+            return False
+        if post.id not in data["erased"]:
             learn(data, [post], clock(), whole=False)
-    mine = post and ours(data, post)
-    return mine and (not why or any(tie in mine for tie in why))
+        if not mine():
+            return None if shown else False
+        shown = True
+    return True
 
 
 def rows_of(data, post):
@@ -375,25 +393,28 @@ def rows_of(data, post):
 
 
 def take_down(store, api, clock, post, why):
-    """Delete this waiting post, if it still is the Mini's. Returns whether there is news. One that Blotato did not delete, or
-    could not show again, is tried in every cycle and stays on the list until it is gone. Hank hears of it at once, and then
-    once a day for each post."""
-    data, done = store.data, False
+    """Delete this waiting post, if it still is the Mini's. Returns whether there is news. One that is not deleted for certain is
+    tried in every cycle and stays on the list until it is gone. Hank hears of it at once, and then once a day for each post."""
+    data, done = store.data, "unread"
     with suppress(Incomplete):
-        done = delete(api, post.id) if current(data, api, clock, post, why) else "not ours"
-    now = clock()
-    data["refused"] = [i for i in data["refused"] if i != post.id] + [post.id] * (done is False)
-    if done in (True, None):  # a post that still waited did not go out at any earlier time it once had
-        late = not done or past(post.time, now)
+        mine = current(data, api, clock, post, why, store.began)
+        done = delete(api, post.id) if mine else "changed" if mine is None else ""
+    if done == "missing" and post.id in data["erased"]:
+        done = ""  # its delete was confirmed before: a "conflict"
+    now, before = clock(), data["refused"].pop(post.id, None)
+    if done == "deleted":  # a post that still waited did not go out at any earlier time it once had
+        late = past(post.time, now)
         data["shown"] = {key: entry for key, entry in data["shown"].items()
                          if entry["id"] != post.id or late and past(entry["time"], now)}
-    if done is True:
-        data["check"]["deleted"].append(post.id)
         data["erased"][post.id] = "|".join([post.time, *proved(data, post.id)[:1]])
+    elif done:
+        data["refused"][post.id] = done
+    if news := done == "deleted" or done == "lost" != before:
+        data["check"]["deleted"].append(post.id)
         for row in rows_of(data, post):
             row["deleted"] = True
     store.save()
-    return done is True or done is False and pressing(data, now, post)
+    return news or bool(done) and pressing(data, now, post)
 
 
 def taken_out(data):
@@ -450,6 +471,8 @@ def go_through(store, api, clock, permission, posts):
     data, index, check = store.data, slots(store.data), store.data["check"]
     for post in sorted(posts, key=when):
         own = ours(data, post)
+        if not own and data["refused"].get(post.id) != "changed":
+            data["refused"].pop(post.id, None)  # Hank made it his own
         if closed := [tie for tie in own if tie.get("closed")]:
             if take_down(store, api, clock, post, closed):
                 check["weeks"] = sorted({*check["weeks"], *(tie["closed"].partition("|")[2] for tie in closed)})
@@ -460,14 +483,14 @@ def go_through(store, api, clock, permission, posts):
             verdict = permission.ask(tie, near)
             if closed:
                 continue  # it could not be deleted: a withdrawal is news all the same
-            if verdict == "ok" and post.id in data["refused"]:
-                data["refused"].remove(post.id)  # it may stay
+            if verdict == "ok" and data["refused"].get(post.id) != "changed":
+                data["refused"].pop(post.id, None)  # it may stay
             if not own or verdict != "held" and not (verdict == "retry" and near):
                 continue
             if take_down(store, api, clock, post, [one for one in own if one["photo"] == tie["photo"]]):
                 if verdict == "held":
                     permission.blame(tie)
-                elif post.id in data["erased"]:
+                elif post.id in check["deleted"]:
                     check["late"].append(f"{clock_time(post.time)} · {name(tie['photo'], tie['project'])}")
             for row in rows_of(data, post):
                 if row.get("deleted") and row["status"] in OPEN:
@@ -483,7 +506,7 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
     permitted(tie): "ok", "held" (withdrawn, moved, changed or not found) or "retry" (no answer). Reading the calendar can take
     many minutes. So what is due within the hour or known to go (photo: one that was just found) comes first, as it was last
     seen. brief: nothing more. A post of the last day counts too, so that Hank hears of it."""
-    data, permission, now = store.data, Permission(store.data, permitted, early), clock()
+    data, permission, store.began = store.data, Permission(store.data, permitted, early), (now := clock())
     index, known = slots(data), {photo, *data["withdrawn"]}
     go_through(store, api, clock, permission, [post for post in ahead(data, now) if when(post) - now < SOON or any(
         tie.get("closed") or tie["photo"] in known for tie in pictures(data, index, post))])
@@ -512,10 +535,11 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
             check["public"].append(text)
 
     # A post is off the list once it is known not to have gone out: its delete was confirmed, or two answers did not show it.
-    waits, seen, out = {w.id for w in ahead(data, clock(), missing=True)}, {w.id for w in present(data)}, []
+    # It waits at the time it was last seen with, whatever later time it had before Hank moved it.
+    seen, out = {w.id for w in present(data)}, []
     for post in {w.id: w for w in present(data, missing=True)}.values():
         who, photos = owner(data, post)[0], pictures(data, index, post)
-        if post.id in waits or who is not OURS and post.id not in seen or past(post.time, day) and again.isdisjoint(
+        if not past(post.time, clock()) or who is not OURS and post.id not in seen or past(post.time, day) and again.isdisjoint(
                 tie["photo"] for tie in photos):
             continue
         out += photos
@@ -589,21 +613,31 @@ def message(store, api, clock, first=False):
     except Incomplete:
         calendar, whole = ahead(data, clock()), False
     check, here = data["check"], {w.id for w in calendar}
-    count, stuck = len(set(check["deleted"]) - here), here.intersection(data["refused"])
+    count = len(set(check["deleted"]) - here)
     hand, text = by_hand(data, calendar, since)
+    left = {i for i, held in data["refused"].items() if held == "changed"} - {post.id for _, post in yours(data, calendar)}
+    stuck = {i for i in here.intersection(data["refused"]) if data["refused"][i] != "changed"}
+    if left := [w for w in calendar if w.id in left]:
+        text.append("Two looks in this check did not agree whether these show the Mini's photo, so the Mini left them. Delete them "
+                    "yourself if they must not run:\n" + "\n".join(listed(data, left, since=since)))
+    waits = len(stuck) + len(left) + hand
     photos = ["Withdrawn, or changed in CompanyCam after the preview was made:\n"
               + "\n".join("  " + photo for photo in few(check["photos"]))] * bool(check["photos"])
     public = ["The Mini cannot tell what became of these posts. They may be public. Look on the platform, and take down there "
               "what you find:\n" + "\n".join("  " + line for line in check["public"])] * bool(check["public"])
     if not whole:
         if stuck:
-            text.append("Blotato did not delete these. Do not wait for the Mini:\n" + "\n".join(
+            text.append("These are not deleted. Do not wait for the Mini:\n" + "\n".join(
                 listed(data, [w for w in calendar if w.id in stuck], stuck, since)))
+        if done := finished(data):
+            text.append("Deleted now, after an earlier email said that they still waited:\n" + "\n".join(
+                "  " + clock_time(stamp) for stamp in done))
         text += [*photos, *public, f"The Mini could not finish. {LOOK}." + " More may wait there than is named here." * bool(text)]
-        return False, len(stuck) + hand, "\n\n".join(text)
+        return False, waits, "\n\n".join(text)
     text.append(f"Deleted {count} post{'s' * (count != 1)}. " + f"Now o{LOOK[1:]}: https://my.blotato.com")
     if stuck:
-        text.append(f"Blotato did not delete {len(stuck)}, marked below. The Mini tries again every 15 minutes: do not wait.")
+        who = "The Mini" if any(data["refused"][i] == "unread" for i in stuck) else "Blotato"
+        text.append(f"{who} did not delete {len(stuck)}, marked below. The Mini tries again every 15 minutes: do not wait.")
     if check["unsent"]:
         text.append("The Mini was updated. These older emails were not sent, because they may be out of date:\n"
                     + "\n".join("  " + subject for subject in check["unsent"]))
@@ -626,15 +660,16 @@ def message(store, api, clock, first=False):
                 + (" The Mini emails it once a day until every photo post that waited at the withdrawal is gone."
                    if check["photos"] else "")
                 + " The check still runs. Another email follows if it deletes or finds more." * first)
-    return True, len(stuck) + hand, "\n\n".join(text)
+    return True, waits, "\n\n".join(text)
 
 
 def told(store, now, done=True, screen=False):
     """The message went out. done: it was the last one of this check. screen: it was only shown, so Hank still gets an email
     about the posts that only he can delete."""
     data = store.data
-    named = ([] if screen else [post.id for _, post in yours(data, ahead(data, now))]) + data["refused"] * done
+    named = [*data["refused"], *([] if screen else [post.id for _, post in yours(data, ahead(data, now))])]
     data["mailed"].update({"named/" + i: today(now, "") for i in named})
+    data["refused"] = {i: held for i, held in data["refused"].items() if held != "changed"}  # nothing more to do about it
     if not screen:
         data["check"]["public"] = []  # every message names these, also one without a whole answer
     if done:
@@ -651,8 +686,8 @@ def listed(data, posts, stuck=(), since=None):
     reported that ID under the brand's name. since: one that no answer showed after that says when it was last seen."""
     seen = {entry["id"]: entry["seen"] for entry in data["shown"].values()
             if since and not entry["gone"] and datetime.fromisoformat(entry["seen"]) < since}
-    failed = {w.id: " · COULD NOT DELETE" + " · UNCERTAIN whether it is still the Mini's" * (not proved(data, w.id))
-              for w in posts if w.id in stuck}
+    failed = {i: " · COULD NOT DELETE" + (" · UNCERTAIN whether it is still the Mini's: the Mini could not look at it again, so "
+                                          "it held off") * (data["refused"][i] == "unread") for i in stuck}
     return ["  " + " · ".join([
         clock_time(w.time), BRANDS.get(data["places"].get(w.place)) or f"account {w.place.split()[-1]}",
         LABELS.get(w.platform, str(w.platform)), "photo" if w.urls else "no photo", words(w.text)[:60] or "no words"])

@@ -126,7 +126,7 @@ class Refused(OneList):
         self.web.fail.clear()
         self.mail.clear()
         self.tick(at(1, 12, 5))
-        self.assertEqual((self.data["refused"], "COULD NOT DELETE" in str(self.mail)), ([], False))
+        self.assertEqual((self.data["refused"], "COULD NOT DELETE" in str(self.mail)), ({}, False))
         self.assertRegex(self.mail[-1][1], "^1 post still waits · ")
 
     def test_with_the_label_back_it_may_stay(self):
@@ -136,7 +136,7 @@ class Refused(OneList):
         self.assertEqual(len(self.data["refused"]), 3)
         self.web.labels["702"] = ["Photo OK"]
         self.tick(at(1, 11, 35))
-        self.assertEqual(self.data["refused"], [])
+        self.assertEqual(self.data["refused"], {})
 
     def test_only_a_confirmed_deletion_is_to_be_made_again(self):
         self.web.fail = {("GET", "/v2/projects/702"): 503, ("DELETE", "/v2/schedules"): 503}
@@ -186,10 +186,10 @@ class NotWhole(OneList):
             self.web.labels["702"] = []
             self.mail.clear()
             self.tick(at(1, 11, 20))
-        self.assertEqual({len(self.tops()), *(s.split(" · ")[0] for s, _ in self.tops())}, {2, "1 post still waits"})
+        self.assertEqual({len(self.tops()), *(s.split(" · ")[0] for s, _ in self.tops())}, {2, "2 posts still wait"})
         self.assertIn("More may wait there than is named here.", self.mail[-1][2])
         self.assertIn("last seen Tue Dec 01, 10:45 AM CT", self.tops()[0][1])  # the first email came before the answer
-        self.assertNotIn("last seen", self.tops()[1][1])
+        self.assertNotIn("last seen", next(row for row in self.tops()[1][1].splitlines() if LINE in row))
 
 
     def test_a_post_that_this_answer_lacks_is_still_named_with_the_time_it_was_seen(self):

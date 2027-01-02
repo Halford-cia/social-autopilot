@@ -613,7 +613,7 @@ class HandOver(Calendar):
 
     def test_one_deleted_while_the_pages_came_in_is_not_learned_again(self):
         post = Waiting("one", "facebook", "page", "2026-12-01T18:15:00+00:00", set(), "Words")
-        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, doubt=[], conflict="", refused=[]), save=lambda: None)
+        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, doubt=[], conflict="", refused={}), save=lambda: None)
 
         def waiting(_):
             store.data["erased"]["one"] = post.time

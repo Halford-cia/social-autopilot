@@ -1,4 +1,4 @@
-"""C489: what proves that a post is the Mini's, and what Hank hears when Blotato does not delete one."""
+"""C489 and C499: what proves that a post is the Mini's, and what Hank hears when Blotato does not delete one."""
 
 from contextlib import suppress
 from copy import deepcopy
@@ -12,7 +12,7 @@ from test_look import Look
 
 from social.api import Blotato
 from social.runtime import State
-from social.sweep import NOT_OURS, OURS, UNKNOWN, owner, sweep, waiting
+from social.sweep import NOT_OURS, OURS, UNKNOWN, message, owner, sweep, waiting
 
 A7 = "acacia/2026-12-06/facebook"
 FRIDAY = "2026-12-04T21:00:00Z"
@@ -28,8 +28,26 @@ class Proof(Calendar, Look):
     def make_his(self, i="copy"):
         self.web.schedules[i]["draft"]["content"].update(text="Office closed on Friday", mediaUrls=[OTHER])
 
-    def refuse(self, i, path="DELETE"):
-        self.web.fail[path, "/v2/schedules" + f"/{i}" * bool(i)] = 503
+    def refuse(self, i, path="DELETE", status=503):
+        self.web.fail[path, "/v2/schedules" + f"/{i}" * bool(i)] = status
+
+    def unanswered(self, i):
+        """Every delete of it gets no answer, and when it is asked for again Blotato says that it is not there."""
+        real, asked = self.web.blotato, []
+
+        def blotato(method, path, query, body):
+            if (method, path) != ("DELETE", f"/v2/schedules/{i}"):
+                return real(method, path, query, body)
+            asked.append(path)
+            if len(asked) % 2:
+                raise TimeoutError
+            return None
+
+        self.web.blotato = blotato
+
+    def marked(self):
+        """The messages that mark a post as not deleted."""
+        return [text for text in self.checks() if "COULD NOT DELETE" in text]
 
     def public(self):
         return [line for m in self.mail if "They may be public" in m[2]
@@ -46,9 +64,9 @@ class Refused(Proof):
         self.own = self.one(A2)
 
     def test_a_closed_post_that_still_waits_is_asked_about_in_every_check(self):
-        """P0: moved or copied to Friday, its closing refused, and then the customer withdrew."""
-        for how in ("moved", "copied"):
-            with self.subTest(how=how):
+        """P0: moved or copied to Friday, its closing refused or "not found", and then the customer withdrew."""
+        for how, answer in (("moved", 503), ("copied", 503), ("moved", 404), ("copied", 404), ("moved", None)):
+            with self.subTest(how=how, answer=answer):
                 self.fresh()
                 self.web.schedules.clear()
                 self.web.fail.clear()
@@ -63,7 +81,7 @@ class Refused(Proof):
                     self.copy()
                 i = self.own if how == "moved" else "copy"
                 self.advance(at(4, 13))
-                self.refuse(i)
+                self.refuse(i, status=answer) if answer else self.unanswered(i)
                 self.repo.by_hank.add(1)
                 self.advance(at(4, 13, 30))
                 for minute in (45, 60, 75):
@@ -103,6 +121,33 @@ class Refused(Proof):
             self.advance(at(1, 11) + timedelta(minutes=minute))
         self.assertEqual(self.public(), ["  Acacia Roofing A2 · Facebook Page · Tue Dec 01, 12:15 PM CT",
                                          "  Stay Eden E2 · Facebook Page · Tue Dec 01, 01:00 PM CT"])
+
+    def test_not_found_is_followed_by_the_second_email(self):
+        """P0: five went out, one on each feed, and nobody named them."""
+        self.advance(at(1, 11, 15))
+        self.refuse("", status=404)
+        self.close(at(1, 11, 30))
+        self.assertRegex(self.subjects()[-1], "^30 posts still wait")
+        for minute in (45, 60, 75):
+            self.advance(at(1, 11) + timedelta(minutes=minute))
+        self.assertEqual([line.split(" · ")[1] for line in self.public()], [
+            "Instagram", "Facebook Page", "Google Business Profile", "Instagram", "Facebook Page"])
+        self.web.fail.clear()
+        self.assertEqual(self.deleted(self.told(at(1, 12, 30))), [25])
+
+    def test_one_that_hank_deleted_first_raises_no_alarm(self):
+        self.advance(at(1, 11))
+        self.hank_deletes(self.own)
+        self.close(at(1, 11, 15))
+        for hour in (12, 13, 26):
+            self.advance(at(1, 0) + timedelta(hours=hour))
+        self.assertEqual((self.public(), self.marked(), self.data["refused"]), ([], [], {}))
+
+    def test_a_ledger_of_the_last_version_is_read(self):
+        self.data["refused"] = [self.own]
+        self.save()
+        with State(self.root) as store:
+            self.assertEqual(store.data["refused"], {self.own: "refused"})
 
     def test_one_answer_without_it_skips_no_question(self):
         self.copy()
@@ -233,6 +278,99 @@ class Copies(Proof):
                 self.assertIn("copy", self.web.schedules)
                 self.assertEqual(len(self.web.schedules), 1 if how == "close" else 33)
 
+    def test_one_old_answer_never_costs_him_a_copy_he_changed(self):
+        """P1: the first answer still had the Mini's photo. Which one is old makes no difference."""
+        for how in ("remove", "label", "close", "quick"):
+            for which in range(4):
+                with self.subTest(how=how, which=which):
+                    self.setUp()
+                    old, real, answers = deepcopy(self.web.schedules["copy"]), self.web.blotato, []
+                    self.make_his()
+                    now = self.web.schedules["copy"]
+
+                    def blotato(method, path, query, body, old=old, real=real, answers=answers, now=now, which=which):
+                        if (method, path) != ("GET", "/v2/schedules") or "copy" not in self.web.schedules:
+                            return real(method, path, query, body)
+                        self.web.schedules["copy"] = old if len(answers) == which else now
+                        page = deepcopy(real(method, path, query, body))
+                        self.web.schedules["copy"] = now
+                        answers.extend([1] * any(item["id"] == "copy" for item in page["items"]))
+                        return page
+
+                    self.now += timedelta(minutes=12)
+                    self.mail.clear()
+                    with patch.object(self.web, "blotato", blotato):
+                        if how == "remove":
+                            text = self.cli("remove", "702")[1]
+                        elif how == "quick":
+                            with State(self.root) as store:
+                                sweep(store, Blotato("fixture"), lambda: self.now, lambda _: "held",
+                                      photo="companycam/102", brief=True)
+                                text = message(store, Blotato("fixture"), lambda: self.now, True)[2]
+                        else:
+                            self.web.labels["702"] = [] if how == "label" else ["Photo OK"]
+                            self.close(self.now) if how == "close" else self.tick()
+                            text = "\n".join(self.checks())
+                    self.assertEqual(self.web.schedules["copy"]["draft"]["content"]["text"], "Office closed on Friday")
+                    if which == 0:  # the two looks did not agree
+                        self.assertRegex(text, "did not agree(.|\n)*yourself if they must not run:\n.*Office closed on Friday")
+                        self.assertEqual(text.count("did not agree"), 1)
+
+    def test_the_quick_check_looks_twice_and_deletes_a_copy(self):
+        with State(self.root) as store:
+            self.now += timedelta(minutes=5)
+            sweep(store, Blotato("fixture"), lambda: self.now, lambda _: "held", photo="companycam/102", brief=True)
+        self.assertNotIn("copy", self.web.schedules)
+
+    def outage(self, when):
+        """A copy waits for 12:45 PM. The week is closed at noon, and the calendar cannot be read."""
+        self.web.schedules["copy"]["scheduledAt"] = when
+        self.advance(at(1, 11, 45))
+        self.refuse("", "GET")
+        self.mail.clear()
+        self.close(at(1, 12))
+
+    def test_one_outage_gives_one_email_for_the_same_fact(self):
+        """P1: six in half an hour. And Blotato did not refuse it: the Mini never asked. Hank had moved it up from Friday."""
+        self.outage("2026-12-01T18:45:00Z")
+        for minute in (15, 30):
+            self.advance(at(1, 12, minute))
+        self.assertEqual(len(self.checks()), 1)
+        text = next(m[2] for m in self.mail if "still wait" in m[1])
+        self.assertIn("the Mini could not look at it again, so it held off", text)
+        self.assertNotIn("Blotato did not delete", text)
+        self.advance(at(1, 12, 45))
+        self.assertEqual(self.public(), ["  Acacia Roofing A2 · Facebook Page · Tue Dec 01, 12:45 PM CT"])
+
+    def test_new_facts_in_an_outage_are_told_at_once(self):
+        self.refuse(self.one("acacia/2026-12-03/facebook"))
+        self.outage("2026-12-01T22:45:00Z")
+        for minute, change, words in (
+                (15, lambda: self.web.labels.update({"702": []}), "CompanyCam photo 102 from job 702"),
+                (30, lambda: self.web.fail.pop(("DELETE", "/v2/schedules/" + self.one("acacia/2026-12-03/facebook"))),
+                 "Deleted now, after an earlier email said that they still waited:\n  Thu Dec 03, 12:15 PM CT")):
+            self.mail.clear()
+            change()
+            self.advance(at(1, 12, minute))
+            self.assertEqual((len(self.mail), words in self.mail[0][2]), (1, True))
+            self.mail.clear()
+            self.advance(at(1, 12, minute + 5))
+            self.assertEqual(self.mail, [])
+
+    def test_a_mark_goes_when_the_copy_is_read_again_and_is_his(self):
+        self.outage("2026-12-01T22:45:00Z")
+        self.make_his()
+        self.web.fail.clear()
+        self.mail.clear()
+        self.advance(at(1, 12, 15))
+        self.assertEqual((self.marked(), self.data["refused"], list(self.web.schedules)), ([], {}, ["copy"]))
+
+    def test_one_that_was_read_and_not_deleted_is_not_called_uncertain(self):
+        self.refuse("copy")
+        text = self.close()[0]
+        self.assertIn("COULD NOT DELETE", text)
+        self.assertNotIn("UNCERTAIN", text)
+
     def test_a_copy_that_cannot_be_read_again_is_named_as_uncertain_and_tried_again(self):
         self.web.labels["702"] = []
         self.refuse("", "GET")
@@ -316,6 +454,19 @@ class Text(Proof):
             self.assertIn(f"  A7 · {feed} · sent for Sun Dec 06, 12:15 PM CT · ", text)
         self.assertIn("  A1 · Instagram · sent for Mon Nov 30, 08:15 AM CT · ", text.split("Not recognised")[1])
         self.assertNotIn("Blotato shows these now", text)
+
+    def test_the_handover_says_that_another_picture_protects_nothing(self):
+        """P1: the photo post was learned later, and was deleted with the picture Hank had put in."""
+        with self.old_answers({}):
+            self.tick()
+        self.assertIn("The Mini can still learn which entry one of these is, and can then delete it whatever it shows", self.note())
+        self.assertIn("Changing the picture or the words does not protect a post that the Mini made", self.note())
+        self.assertIn("make a separate new post, not a copy", self.note())
+        own = self.one("acacia/2026-12-01/facebook")
+        self.tick(self.now + timedelta(minutes=15))
+        self.make_his(own)
+        self.close(self.now + timedelta(minutes=15))
+        self.assertNotIn(own, self.web.schedules)
 
     def test_an_earlier_one_is_named_with_the_time_and_picture_it_has_now(self):
         self.tick()
