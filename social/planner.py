@@ -34,10 +34,6 @@ def number(slot):
     return f"{PREFIX[brand]}{date.fromisoformat(day).weekday() + 1}"
 
 
-def named(slot):
-    return f"{BRANDS[slot.split('/')[0]]} {number(slot)}"
-
-
 def slots(brand, start):
     return [datetime.combine(start + timedelta(days=i), time(*TIMES[brand][i]), CT) for i in range(7)]
 
@@ -155,8 +151,8 @@ def render(batches, earlier=()):
         "nothing. To change the words or time of one post, or to delete it, use Blotato's calendar.",
         "",
         "**To stop the week, close this issue.** At the Mini's next check, nothing more of this week is scheduled, and "
-        "the Mini deletes its posts with a photo: both brands, also from an earlier preview. Only you can delete one without a "
-        "photo or one you made by hand. An email lists every post that Blotato still shows. In any case, open Blotato's calendar "
+        "the Mini deletes the posts it sent with a photo: both brands, also from an earlier preview. Only you can delete one it "
+        "sent without a photo or one you made by hand. An email lists every post that Blotato still shows. In any case, open Blotato's calendar "
         "and check both brands: the Mini can miss a post. If no email comes within 30 minutes, delete the posts there. "
         "Leave the issue open as long as the posts should go out. Editing its text stops nothing, but an edited preview "
         "cannot be approved any more. For another version, ask for a new preview.",

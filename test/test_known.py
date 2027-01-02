@@ -459,7 +459,7 @@ class MovedText(Known):
         self.assertIn("New announcement", told[0])
         self.cli("new-preview")  # none of these slots is offered again: nobody knows what became of the post
         self.tick()
-        self.assertEqual(self.repo.bodies[2].count(" · Facebook Page, Google Business Profile · UNKNOWN: look for it"), 7)
+        self.assertEqual(self.repo.bodies[2].count(" · handed to Blotato, UNKNOWN which entry it is"), 14)  # each feed by itself
         self.assertNotIn("already handed to Blotato", self.repo.bodies[2])
 
 
@@ -475,7 +475,8 @@ class NoPhoto(Known):
     def test_the_email_after_the_approval_says_so_and_lists_them(self):
         self.assertIn("**Only you can delete this post later.**", self.repo.bodies[1])
         told = next(m[2] for m in self.mail if m[1].startswith("Acacia Roofing") and "was handed" in m[1])
-        self.assertEqual(told.split("UNKNOWN: nothing proves")[1].count(" CT · Acacia Roofing · "), 14)
+        slots, entries = told.split("ONLY YOU can delete these")[1].split("Blotato shows these now")
+        self.assertEqual((slots.count(" · sent for "), entries.count(" CT · Acacia Roofing · ")), (14, 14))
         self.assertIn("Acacia Roofing: 14 posts were handed to Blotato.", told)
 
     def test_one_that_was_moved_to_the_next_week_and_reworded_is_still_named(self):

@@ -629,8 +629,8 @@ class PartlySent(CommandLine):
         self.tick()
         body = self.repo.bodies[2]
         self.assertNotIn("is in Blotato yet", body)
-        self.assertIn("- A1 · Mon Nov 30, 08:15 AM CT · Instagram · UNKNOWN", body)
-        self.assertIn("- E1 · Mon Nov 30, 07:30 PM CT · Instagram · UNKNOWN", body)
+        self.assertIn("  A1 · Instagram · sent for Mon Nov 30, 08:15 AM CT · UNKNOWN", body)
+        self.assertIn("  E1 · Instagram · sent for Mon Nov 30, 07:30 PM CT · UNKNOWN", body)
         self.comment("/approve " + self.code(1), issue=2)
         self.tick()
         self.assertEqual(len(self.web.schedules), 33)

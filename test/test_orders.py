@@ -1,13 +1,15 @@
-"""C471: random orders of what Hank, the office and the services do in one week. Who made each post is known here from the
-simulated Blotato itself, never from the ledger.
+"""C471 and C489: random orders of what Hank, the office and the services do in one week. Who made each post is known here from
+the simulated Blotato itself, never from the ledger.
 
-After every check: only what the Mini made was deleted, and only for a closing or a withdrawal. What it made and must go is gone.
-Every other waiting post of a closed, withdrawn or removed slot was named, also at least 30 minutes before its time. No email
-names a post that the newest answer no longer shows."""
+After every check: only what was the Mini's at that moment was deleted, and only for a closing or a withdrawal. What must go is
+gone or, if Blotato refused, named, and a second email follows if it goes out. Each photo that a post may wait with was asked
+about. Every other waiting post of a closed, withdrawn or removed slot was named, also at least 30 minutes before its time. No
+email names a post that the newest answer no longer shows."""
 
 import json
 import random
 import re
+from collections import Counter
 from contextlib import suppress
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -113,8 +115,8 @@ class Examples(Look):
 
 
 class Orders(Calendar):
-    LIMIT = 3600  # 100 weeks take two minutes, and far longer on a busy Mini
-    FIRST, RUNS = 0, 100
+    LIMIT = 3600  # 60 weeks take two minutes, and far longer on a busy Mini
+    FIRST, RUNS = 0, 60
 
     def setUp(self):
         super().setUp()
@@ -153,19 +155,27 @@ class Orders(Calendar):
         vars(self.repo).update(deepcopy(self.was))
         self.data, self.now, self.dice, self.made, self.log = json.loads(self.files[0]), SUNDAY, dice, 0, []
         self.sent_as, self.uploads = {}, {}  # calendar ID: the day it was sent for. Address: that day
-        self.proved, self.out, self.closed = set(), set(), False
+        self.proved, self.out, self.taken, self.last, self.closed = set(), set(), set(), {}, False
         # heard: the posts that an email named. named: when one first did so as the post is now, which the last hours must do.
         self.known, self.named, self.heard, self.owed = {}, {}, set(), set()
-        self.cut = self.down = 0
+        self.cut = self.down = self.refusing = 0
+        # refused: posts that must go and that the Mini could not delete. due: those of them that went out, as an email must
+        # name them. public: what the emails named. lately: what the last two checks were shown, with the photos behind it.
+        self.refused, self.owing, self.public, self.seen, self.lately = set(), Counter(), Counter(), set(), {}
+        self.lose = dice.choice((None, None, "refused", "accepted"))  # one send gets no answer
         # wrong: collected here, because the program catches whatever is raised inside a request or an email.
         self.lost, self.late, self.served, self.wrong = set(), {}, set(), []
         if dice.random() < .7:
             self.approve()
-            self.check()
-            self.assertEqual((len(self.web.schedules), len(self.proved)), (10, 10))  # or this test would prove nothing
+            lost = self.lose
+            for _ in range(3 if lost else 1):
+                self.check()
+            self.assertEqual((len(self.web.schedules), len(self.proved)),  # or this test would prove nothing
+                             {None: (10, 10), "refused": (9, 9), "accepted": (10, 9)}[lost])
         actions = [self.by_hand_now] * 4 + [self.copy, self.move_one, self.move_one, self.edit, self.edit, self.swap, self.swap,
                    self.withdraw, self.withdraw, self.take_out, self.close_week, self.pages_fail, self.pages_fail, self.miss,
-                   self.hide, self.mail_down, self.approve]
+                   self.hide, self.mail_down, self.approve, self.refuse, self.refuse,
+                   self.take_over, self.take_over]
         for _ in range(dice.randint(6, 11)):
             self.until(self.now + timedelta(minutes=dice.choice((15, 45, 120, 400, 900))))
             action = dice.choice(actions)
@@ -174,14 +184,20 @@ class Orders(Calendar):
             if dice.random() < .8:
                 self.check()
         self.cut = self.down = 0
+        self.refusing = dice.choice((0, 999))
         self.check()
         self.until(SUNDAY + timedelta(days=8))
+        self.assertEqual(self.owing - self.public, Counter(), ("went out, and no second email", self.log))
+        self.check()
+        before = self.public.copy()
+        self.check()
+        self.assertEqual(self.public, before, ("named again", self.log))
 
     def until(self, end):
         """Blotato publishes what is due. The two checks that matter most for a post, 45 and 30 minutes ahead, are always made."""
         while True:
             checks = {self.due(i) - timedelta(minutes=m) for i in self.web.schedules if self.must_name(i) or self.must_go(i)
-                      for m in (45, 30)}
+                      for m in (45, 30)} | ({self.now + timedelta(minutes=15)} if self.owing - self.public else set())
             dues = {self.due(i) for i in self.web.schedules}
             steps = [t for t in checks if self.now < t <= end] + [t for t in dues if t <= end]
             if not steps:
@@ -193,30 +209,44 @@ class Orders(Calendar):
                 if self.form(i) in self.owed:
                     self.assertLessEqual(self.named.get(self.shape(i), self.now), self.due(i) - timedelta(minutes=30),
                                          (i, self.shape(i), self.log))
+                if i in self.refused and i in self.lately and self.must_go(i) and self.last[i] == self.shape(i):
+                    self.owing[self.public_line(i)] += 1
                 self.web.publish(i)
         self.now = max(self.now, end)
 
     def check(self):
+        earlier, calls = self.seen, len(self.web.calls)
         self.seen, self.always = set(), None
         with suppress(OSError):  # Mail is down: the cycle stops at its last email
             self.tick()
         self.assertEqual(self.wrong, [], self.log)
+        asked = {path.split("/")[3] for _, _, path in self.web.calls[calls:] if path.endswith("/labels")}
+        self.lately = {i: days for i, days in self.lately.items() if i in self.seen | earlier and i in self.web.schedules}
+        for i, days in self.lately.items():
+            jobs = {str(self.days[day]["job"]) for day in days if day not in self.taken and self.days[day]["job"]}
+            self.assertTrue(self.due(i) <= self.now or jobs <= asked, ("nobody asked about its photo", i, jobs, self.log))
         for i in self.always or ():
-            self.assertFalse(i in self.web.schedules and self.must_go(i), ("not deleted", i, self.log))
+            if i in self.web.schedules and self.must_go(i):
+                self.assertTrue(self.refusing or self.cut and i not in self.proved, ("not deleted", i, self.log))
+                self.refused.add(i)
+                self.assertTrue(self.down or i in self.heard, ("refused and not named", i, self.log))
         if not self.down:
             for i in self.seen & self.web.schedules.keys():
                 if self.must_name(i) and self.due(i) > self.now:
                     self.assertIn(i, self.heard, ("not named", i, self.shape(i), self.log))
                     if self.due(i) - self.now >= timedelta(minutes=30):
                         self.owed.add(self.form(i))
-        self.cut, self.down, self.lost = max(0, self.cut - 1), max(0, self.down - 1), set()
+        self.cut, self.down, self.refusing = (max(0, n - 1) for n in (self.cut, self.down, self.refusing))
+        self.lost = set()
 
     def service(self, method, path, query, body):
         if method == "DELETE":
             i = path.split("/")[-1]
             if i in self.web.schedules:
-                if not any(map(self.gone, self.ours(i))):
+                if not self.must_go(i):
                     self.wrong.append(("deleted, and not the Mini's or for no reason", i, self.shape(i)))
+                if self.refusing:
+                    raise HTTPError("https://example.invalid", 503, "mock", {}, None)
                 self.known.pop(i, None)
         if (method, path) == ("GET", "/v2/schedules"):
             start = int(query.get("cursor", 0))
@@ -235,30 +265,46 @@ class Orders(Calendar):
                 return page
             finally:
                 self.web.schedules = kept
+        if (method, path) != ("POST", "/v2/posts"):
+            return self.blotato(method, path, query, body)
+        when = datetime.fromisoformat(body["scheduledTime"])
+        day = next(d["id"] for d in self.days.values() if d["time"] == when and body["post"]["accountId"].startswith(d["brand"]))
+        self.uploads.update(dict.fromkeys(body["post"]["content"]["mediaUrls"], day))
+        lost, self.lose = day == "A2" and self.lose, self.lose if day != "A2" else None
+        if lost == "refused":
+            raise TimeoutError
         answer = self.blotato(method, path, query, body)
-        if (method, path) == ("POST", "/v2/posts"):
-            when = datetime.fromisoformat(body["scheduledTime"])
-            day = next(d["id"] for d in self.days.values() if d["time"] == when and body["post"]["accountId"].startswith(d["brand"]))
-            self.sent_as[f"schedule-{len(self.web.sent)}"] = day
-            self.uploads.update(dict.fromkeys(body["post"]["content"]["mediaUrls"], day))
+        if lost:
+            raise TimeoutError
+        self.sent_as[f"schedule-{len(self.web.sent)}"] = day
         return answer
 
-    def reading(self, api):
+    def reading(self, api, only=None):
         """Each answer of the calendar: what it showed, and whether it was whole."""
+        whole = False
         try:
-            found = self.waiting(api)
-            self.known = {}
+            found = self.waiting(api, only)
+            if not only:
+                self.known, whole = {}, True
             return found
         finally:
             ids = self.served
             self.known |= {i: self.shape(i) for i in ids}
             self.seen |= ids
-            self.always = ids if self.always is None else self.always & ids
-            self.proved |= {i for i in ids if self.sent_as.get(i) and (self.slots_of(i) or self.addresses(i))}
+            if not only:
+                self.always = ids if self.always is None else self.always & ids
+            self.last |= {i: self.shape(i) for i in ids}
+            exact = Counter(map(self.exactly, ids))
+            self.proved |= {i for i in ids if self.sent_as.get(i) and (
+                self.slots_of(i) if self.sent_as[i] == "A7" else whole and self.exactly(i) and exact[self.exactly(i)] == 1)}
+            self.lately |= {i: self.behind(i) for i in ids}
 
     def send(self, to, subject, body):
         if self.down:
             raise OSError
+        if "They may be public" in body:
+            self.public.update(line.split(" · UNKNOWN")[0].split(" · made by")[0].strip() for line in
+                               body.split("They may be public")[1].split("\n\n")[0].splitlines()[1:])
         for line in body.splitlines():
             if LISTED.search(line):
                 if not any(shape in line for shape in self.known.values()):
@@ -290,6 +336,22 @@ class Orders(Calendar):
         """The days whose upload is behind it: it carries one, or it is the very post that the Mini sent with a photo."""
         return self.addresses(i) + [day for day in [self.sent_as.get(i)] if day and self.days[day]["id"] != "A7"]
 
+    def behind(self, i):
+        """The days whose upload the Mini can know to be behind it now."""
+        return self.addresses(i) + [day for day in self.ours(i) if i in self.proved]
+
+    def exactly(self, i):
+        """(day, feed) if it is exactly what the Mini sent with a photo."""
+        post, platform = self.web.schedules[i]["draft"], self.web.schedules[i]["draft"]["target"]["targetType"]
+        return next(((day, platform) for day in self.addresses(i) if self.days[day]["time"] == self.due(i)
+                     and self.days[day]["words"][platform] == post["content"]["text"]
+                     and self.days[day]["brand"] == self.brand(i)), None)
+
+    def public_line(self, i):
+        day = next(filter(self.gone, self.behind(i)))
+        return (f"{BRANDS[self.brand(i)]} {day} · {LABELS[self.web.schedules[i]['draft']['target']['targetType']]} · "
+                f"{self.due(i):%a %b %d, %I:%M %p} CT")
+
     def slots_of(self, i):
         post = self.web.schedules[i]["draft"]
         return [d["id"] for d in self.days.values() if d["brand"] == self.brand(i) and (
@@ -300,7 +362,7 @@ class Orders(Calendar):
         return self.closed or day in self.out
 
     def must_go(self, i):
-        return any(map(self.gone, self.ours(i))) and (i in self.proved or bool(self.addresses(i)))
+        return any(map(self.gone, self.behind(i)))
 
     def must_name(self, i):
         if self.addresses(i) or self.ours(i) and i in self.proved:
@@ -344,6 +406,17 @@ class Orders(Calendar):
             if self.dice.random() < .8:
                 self.web.schedules[i]["scheduledAt"] = self.some_time()
 
+    def take_over(self):
+        """Hank makes a copy that the Mini has seen his own, and at once takes that photo out."""
+        self.copy()
+        self.check()
+        if copies := [i for i in self.web.schedules if i.startswith("copy") and self.due(i) > self.now + timedelta(minutes=20)]:
+            self.made, days = self.made + 1, self.addresses(copies[-1])
+            self.web.schedules[copies[-1]]["draft"]["content"].update(
+                text=f"His own {self.made}", mediaUrls=[f"https://storage.example.invalid/own-{self.made}.jpg"])
+            for day in days:
+                self.take_out(day)
+
     def move_one(self):
         if one := self.pick():
             self.web.schedules[one]["scheduledAt"] = self.some_time()
@@ -364,11 +437,13 @@ class Orders(Calendar):
         self.web.labels[job] = []
         self.out |= {d["id"] for d in self.days.values() if str(d["job"]) == job}
 
-    def take_out(self):
-        day = self.dice.choice(("E2", "A2", "A3"))
+    def take_out(self, day=None):
+        day = day or self.dice.choice(("E2", "A2", "A3"))
         self.out.add(day)
+        self.taken.add(day)
         self.seen, self.always = set(), None
-        self.cli("remove", self.code(), day)
+        text = self.cli("remove", self.code(), day)[1]  # he reads it on the screen
+        self.heard |= {i for i, shape in self.known.items() if shape in text}
 
     def close_week(self):
         self.repo.by_hank.add(1)
@@ -390,18 +465,6 @@ class Orders(Calendar):
     def mail_down(self):
         self.down = self.dice.randint(1, 3)
 
-
-class OrdersB(Orders):
-    FIRST = 100
-
-
-class OrdersC(Orders):
-    FIRST = 200
-
-
-class OrdersD(Orders):
-    FIRST = 300
-
-
-class OrdersE(Orders):
-    FIRST = 400
+    def refuse(self):
+        """Blotato deletes nothing for some checks."""
+        self.refusing = self.dice.choice((1, 3, 999))
