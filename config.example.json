@@ -1,0 +1,46 @@
+{
+  "notificationEmail": "<Hank's private email>",
+  "approverId": 0,
+  "operationsRepo": "<owner>/<private-operations-repo>",
+  "brief": "~/social/stay-brief.md",
+  "acaciaRepo": "~/social/acacia",
+  "edenRepo": "~/social/stays",
+  "brands": {
+    "acacia": {
+      "photoPermissionTag": "<label on the job in CompanyCam>",
+      "targets": {
+        "instagram": {
+          "accountId": "<acacia-instagram>",
+          "name": "<handle on the profile>"
+        },
+        "facebook": {
+          "accountId": "<facebook-login>",
+          "pageId": "<acacia-page>",
+          "name": "<name on the Page>"
+        },
+        "googlebusiness": {
+          "accountId": "<google-login>",
+          "locationId": "<accounts/.../locations/...>",
+          "name": "<name on the Google profile>"
+        }
+      }
+    },
+    "eden": {
+      "targets": {
+        "instagram": {
+          "accountId": "<eden-instagram>",
+          "name": "<handle on the profile>"
+        },
+        "facebook": {
+          "accountId": "<facebook-login>",
+          "pageId": "<eden-page>",
+          "name": "<name on the Page>"
+        }
+      }
+    }
+  },
+  "claude": {
+    "monthlySpendLimitCents": 1000,
+    "maxTokensPerRun": 16000
+  }
+}
