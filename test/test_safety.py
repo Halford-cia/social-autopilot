@@ -121,7 +121,7 @@ class Cancelled(CommandLine):
         with patch("social.planner.BOOK", "https://example.org/new"):
             self.tick()
         self.assertEqual((self.data["previews"][0]["state"], len(self.web.schedules)), ("outdated", 32))
-        self.assertIn("32 of the week's posts were already handed to Blotato", self.mail[-1][2])
+        self.assertIn("Posts that were already handed to Blotato still go out", self.mail[-1][2])
         self.assertEqual(self.repo.open(), [1])  # and closing it still stops them
         self.repo.by_hank.add(1)
         self.tick()

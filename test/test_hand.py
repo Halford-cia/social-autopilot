@@ -137,9 +137,11 @@ class Reminder(Hand):
 
 class Doubt(Hand):
     def test_one_older_answer_deletes_nothing_that_was_last_seen_different(self):
-        """C445: Hank put his own photo into the Mini's post, and an old answer still showed the Mini's."""
+        """C445: Hank put his own photo into a copy of the Mini's post, and an old answer still showed the Mini's."""
+        self.own, twin = "copy", json.loads(json.dumps(self.web.schedules[self.own]))
+        self.web.schedules["copy"] = dict(twin, sid="copy", scheduledAt="2026-12-02T20:00:00Z")
         old = json.loads(json.dumps(self.web.schedules))
-        self.web.schedules[self.own]["draft"]["content"]["mediaUrls"] = [OTHER]
+        self.web.schedules["copy"]["draft"]["content"]["mediaUrls"] = [OTHER]
         self.tick()
         self.web.labels["702"] = []
         real = self.web.schedules

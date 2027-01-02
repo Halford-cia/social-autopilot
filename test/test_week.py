@@ -159,7 +159,7 @@ class Approval(Mini):
         self.assertEqual(len(self.mail), 4)
         for mail in self.mail:
             self.assertIn("your comment changed nothing", mail[1])
-            self.assertIn("both brands, close its issue. The Mini then deletes the posts it made for it: https://github.example.invalid/owner/ops/issues/1", mail[2])
+            self.assertIn("both brands, close its issue. The Mini then deletes its posts with a photo: https://github.example.invalid/owner/ops/issues/1", mail[2])
 
     def test_deleting_the_used_line_is_answered_also_after_a_refused_one(self):
         self.tick()

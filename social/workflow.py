@@ -149,10 +149,10 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
                 media = api.upload(photo(day["photo"]["sha"]))
                 uploads[pixels] = media
                 # Never thrown away: a copy of the post can wait in the calendar long after its slot is reopened.
-                data["ties"][media] = origin(day["photo"], media)
+                data["ties"][media] = origin(day["photo"], day=f"{brand}/{day['time'][:10]}")
                 store.save()
             media = uploads[pixels]
-            origins = origin(day["photo"], media)
+            origins = origin(day["photo"], media=media)
         look()
         if data["conflict"]:
             return False
@@ -183,6 +183,5 @@ def schedule(batch, dropped, store, api, clock, *, current, recheck, photo, gbp_
             at = result.get("scheduledTime")
             if row["id"] and at and datetime.fromisoformat(at) == due:
                 row["status"] = "scheduled"
-                store.sent.add(key)
             store.save()
     return settled

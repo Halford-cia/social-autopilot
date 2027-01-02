@@ -6,6 +6,8 @@ From there **Blotato owns them**: the calendar, posting, edits, analytics and th
 
 ⚠️ **The Mini cannot take down a post you made by hand.** It deletes only what it made itself. If you fill one of its slots yourself and the customer then withdraws, or you close the week, it emails you at once, and only you can delete that post. **The easiest is to leave the Mini's slots alone.**
 
+⚠️ **The same holds for every post without a photo, also the Mini's own.** Blotato does not say which post in its calendar came from the Mini. An uploaded photo has an address that proves it, and a post without a photo has nothing. So the Mini never deletes one, also not when you close the week. It names each one as **UNKNOWN**, and only you can delete it. The preview says so at each of these posts.
+
 The Mini does only what Blotato cannot:
 
 1. Pick and screen photos, and write captions from reviewed facts.
@@ -35,24 +37,24 @@ If a command says **NOT DONE** or **NOT CHECKED**, it did not work completely. T
 
 **The Mini never tells you that a calendar is clear or that a photo is gone.** It cannot know: you can make, copy and move posts in Blotato, and a copy can carry the same photo under another address.
 
-After you close a week, or when a photo is withdrawn, it deletes the posts it made and sends one message for both brands: **Deleted N posts. Now open Blotato's calendar and check both brands.** If a delete failed or a post of yours is in the way, the subject begins with how many posts still wait. The message is made from a fresh look at the moment it is sent. It lists every post Blotato still shows, whoever made it: time, account, feed, photo or no photo, and the first words. The account comes from Blotato's own entry, never from `config.json`: it is a brand's name only if Blotato itself reported that account under that name, and otherwise the account's ID. Delete there what must not go out.
+After you close a week, or when a photo is withdrawn, it deletes the posts with a photo it made and sends one message for both brands: **Deleted N posts. Now open Blotato's calendar and check both brands.** If a delete failed or a post of yours is in the way, the subject begins with how many posts still wait. The message is made from a fresh look at the moment it is sent. It lists every post Blotato still shows, whoever made it: time, account, feed, photo or no photo, and the first words. The account comes from Blotato's own entry, never from `config.json`: it is a brand's name only if Blotato itself reported that account under that name, and otherwise the account's ID. Delete there what must not go out.
 
 - After a closing it lists all posts, also those of other weeks. For a withdrawn photo it lists every post with a photo, because any of them may carry it.
 - **One answer of the calendar can be old.** So a post that was just seen without the Mini's photo and now shows it is deleted only if the next check shows it too. And a post you made yourself in the place of one of the Mini's counts only after it was there for an hour (or when its time comes), and the email that the week was handed over waits for that. If it disappears and shows again, the hour starts again. If you delete it before that email, the Mini makes its own as soon as two checks in a row, at least 10 minutes apart, do not find yours. A post you delete after that email stays deleted.
 - **A post that once waited at a time that has passed may be public**, whatever the calendar shows later. Its words and photo are not sent to that account again in that week.
-- If two posts wait on one of your accounts at the same time, whatever they say, one email names both. The Mini deletes neither: delete the one you do not want.
+- If two posts wait on one of your accounts at the same time, whatever they say, one email names both, if both still wait after that check's deletions. Another pair, or the same one at another time, gets its own email. The Mini deletes neither: delete the one you do not want.
 - If Blotato shows posts again whose delete it had confirmed, the Mini deletes them again and schedules nothing meanwhile. After an hour an email says **Blotato shows deleted posts again**.
-- A list that ends early, or an entry without its details, is not a whole answer. The Mini takes down what it recognizes there, names your posts that it can read, says that more may wait, schedules nothing on it, and tries again.
+- A list that ends early, a page that fails, or an entry without its details is not a whole answer. What was read still counts: the Mini takes down what it recognizes there, names your posts that it can read and says that more may wait. It checks the permission of every job all the same. It schedules nothing on such an answer, takes no post for gone, and tries again.
 - A post that is only known from an earlier look is named with the time it was **last seen**. The first email after a withdrawal is always made that way, so you may have deleted that post already.
 - If Blotato cannot be read, the message says only **The Mini could not finish. Open Blotato's calendar and check both brands.** The list follows when it can be read again.
 - If Blotato does not delete a post, the message comes at once and marks it **COULD NOT DELETE**. The Mini tries again every 15 minutes and sends another message when it worked. Until then every message counts and marks it. By itself it starts one message a day. Do not wait for that if the post must not go out.
-- After a withdrawal, every check looks again for posts that carry the address of the withdrawn photo, and deletes them.
+- After a withdrawal, every check looks again for posts that carry the address of the withdrawn photo, and deletes them. That goes on until no such post may wait any more, also after the post's own time has passed. So it does for a closed week.
 - For a withdrawn photo the message comes again once a day, until every photo post that waited at the time of the withdrawal is gone, or the job has its label back and the photo is unchanged. A photo you took out with `remove` is never used again.
 - An email that Mail could not send is checked again before it goes out later. If it is no longer true, it is dropped. After an update of this tool, waiting emails of the older version are dropped and named, and a fresh list comes instead.
 
 ### Posts you make by hand
 
-They do not pause the Mini, and it never changes or deletes them. It knows its own posts by Blotato's ID or by the address of the photo it uploaded. ⚠️ A copy you make in Blotato of one of its photo posts carries that address, so it counts as the Mini's.
+They do not pause the Mini, and it never changes or deletes them. It knows its own posts by the address of the photo it uploaded, and by the ID that Blotato showed together with that address. Matching words prove nothing. ⚠️ A copy you make in Blotato of one of its photo posts carries that address, so it counts as the Mini's. ⚠️ A post of the Mini stays the Mini's if you change its words or put another photo in: closing the week, or a withdrawal of the first photo, deletes it. For your own photo make a new post.
 
 - **Your post fills a slot** if it waits on that account at that time, whatever it says, or has the slot's words on that account in the same week. The Mini then makes none there. The email that the week was handed over says **Filled by you** or **Not scheduled**, and a preview drafted later says **Not offered**. The rest of the week goes on as usual. That email is made from the newest look at the calendar, also when Mail sends it late. If the post in the slot is one of the Mini's own that you moved there, it says **Already filled** and names the week it came from: closing that week deletes it.
 - **If you close the week, or the slot's photo is withdrawn, only you can delete your post.** That holds for every post in one of that week's times on one of your accounts, also if it was there before the preview was made, and also without a photo. The Mini cannot compare pictures, so look at it. An email comes at once, before the Mini does anything slow. Its subject says how many posts still wait, and its first lines name each of yours with brand, account and time. It comes again once a day, and at every full check in the last three hours before the post's time, until the post is gone or out.
@@ -86,7 +88,7 @@ These are the only two forms. The Mini reads the issue every 15 minutes. It then
 **Close the week's issue.** At its next check the Mini:
 
 1. schedules nothing more of that week, for good, also if the issue is reopened;
-2. deletes the posts it made for that week: both brands, whatever preview they came from, also those you moved or reworded, but never [one you made by hand](#posts-you-make-by-hand);
+2. deletes its posts with a photo for that week: both brands, whatever preview they came from, also those you moved, copied or reworded, but never one without a photo or [one you made by hand](#posts-you-make-by-hand). The email names those;
 3. sends one email with [every post that Blotato still shows](#always-look-in-blotato).
 
 **Then open Blotato's calendar and check both brands.** Do that too if no email comes within 30 minutes.
@@ -99,7 +101,8 @@ These are the only two forms. The Mini reads the issue every 15 minutes. It then
 Then [ask for a new preview](#get-a-new-preview) if you want another version of the week. Until you do, that week gets no other preview.
 
 - If a post goes out in less than 15 minutes, or the Mini is paused or off, delete it in Blotato's calendar yourself.
-- The Mini knows each of its posts by Blotato's own ID, wherever you moved it, or by the address of its photo. For a post without a photo it learns that ID from the calendar right after sending it. If Blotato did not confirm the post, or the calendar could not be read right then, nothing proves later which post is the Mini's. Matching words are no proof. The slot then counts as filled, nothing is deleted, and the emails name every post that it can be as **UNKNOWN**.
+- The Mini knows each of its posts with a photo wherever you moved it. A post without a photo stays **UNKNOWN**: its slot counts as filled, also in a later preview, nothing is deleted, and the emails name every post that it can be.
+- **A post belongs to the week it was made for**, also if you moved it into another one. Closing that first week deletes it, and its issue stays open as long as one waits.
 - A post it does not find keeps its slot. The Mini looks for it again in every cycle until its time has passed, deletes it if it turns up, and sends another message.
 - A new preview waits until Blotato has accepted every delete.
 - Posts that are already public stay. Take them down on the platform.
@@ -147,7 +150,7 @@ This is checked at these times:
 | In every cycle, for every job in a week that is still to come, approved or not, also if none of its posts is the Mini's | Hank gets an email. It names every post in that photo's times |
 
 - Cycles start every 15 minutes, and the next post to go out is checked first. Right before each post is sent, the Mini asks again about its photo and its week's issue. If Blotato or CompanyCam is slow, a cycle can take much longer than 15 minutes, and the next one waits for it. So every 5 minutes, between two requests, the Mini checks the posts of the next hour again, deletes what must not go out and emails you at once. Commands answer **NOT DONE** meanwhile: if a post cannot wait, delete it in Blotato's calendar.
-- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. This also holds after a new preview replaced the post. If Hank swaps the photo in Blotato and also changes the post's time or words, the Mini can no longer tie that post to the job.
+- Posts are found by their photo, so posts Hank moved, reworded or copied are found too, on any feed. This also holds after a new preview replaced the post. If Hank swaps the photo in a copy, the Mini can no longer tie that copy to the job. The post that the Mini made itself stays tied to it.
 - If a label goes within a day after a post's time, the message names that post as one that may be public. `remove` names them at any later time.
 - The calendar is read every 15 minutes. A copy that is made and published between two checks, or moved forward and published between them, is not noticed.
 - If CompanyCam does not answer, the next cycle asks again, and an email names each photo to check. **A post of the Mini that is due within the hour does not wait for that: after two tries without an answer it is deleted**, and the message says so. Make it by hand only when CompanyCam works again and shows the label on the job, and until the time in the message.

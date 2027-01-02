@@ -88,7 +88,9 @@ class Withdrawal(Look):
     def test_a_photo_removed_while_blotato_was_down_is_reminded_of_too(self):
         self.now = MONDAY
         self.web.fail["GET", "/v2/schedules"] = 503
-        self.assertEqual(self.cli("remove", "702"), (1, "CompanyCam photo 102 from job 702\n" + SHORT))
+        self.assertEqual(self.cli("remove", "702"), (
+            1, "CompanyCam photo 102 from job 702\nWithdrawn, or changed in CompanyCam after the preview was made:\n"
+               "  CompanyCam photo 102 from job 702\n\n" + SHORT))
         self.web.fail.clear()
         self.assertEqual(self.deleted(self.told()), [3])
         self.assertIn("By hand: same photo", self.told(at(1, 1))[0])
@@ -242,7 +244,7 @@ class Restored(Look):
         # The Mini has no record of the three that were sent after the backup, so they are named and left to Hank.
         self.assertEqual((self.deleted(told), len(self.web.schedules)), ([32], 3))
         self.assertEqual(told[0].split("Deleted ")[0].count("  A3 · "), 3)
-        self.assertIn("or the Mini has no record of making them", told[0])
+        self.assertIn("or nothing proves that the Mini made them", told[0])
 
     def test_a_queued_email_of_the_backup_is_not_sent(self):
         self.tick()

@@ -24,8 +24,8 @@ from .planner import (
 )
 from .sources import check, refresh_repo
 from .sweep import (
-    CLI, FINAL, LEAD, LOOK, OPEN, OWN, ahead, clock_time, every, had, headline, listed, maybe, message, mine, monday, name,
-    origin, read, recent, refusals, slots, sweep, taken_out, there, today, told, unknown, untold, when, words,
+    CLI, FINAL, LEAD, LOOK, OPEN, OURS, OWN, UNKNOWN, ahead, clock_time, every, had, headline, listed, message, monday, name, origin,
+    ours, owner, read, recent, refusals, slots, sweep, taken_out, there, today, told, unknown, untold, when, words,
 )
 from .workflow import BadApproval, approval, occupied, schedule
 from .writing import write_week
@@ -40,9 +40,9 @@ LEDGER = {
     "previews": [],  # one per issue: week, brands, code, exact body, state, its repository, the comments already
     # answered, the photo under each post number. "shut": its week is over or was stopped, and it is read no more.
     # "retired": the Mini closed it for a newer one
-    "posts": {},  # brand/date/platform: what happened to it, its words, photo and job. "stopped": the issue Hank closed
-    "uploads": {},  # brand/date/approved photo: its Blotato address
-    "ties": {},  # Blotato address: the photo and job behind it. Nothing ever removes one
+    "posts": {},  # brand/date/platform: what happened to it, its words, photo and job. "closed": the issue Hank closed
+    "uploads": {},  # brand/date/approved photo: its Blotato address. A closed week's are dropped: a new approval uploads again
+    "ties": {},  # Blotato address: the photo, job and "day" behind it, and the issue Hank "closed". Nothing ever removes one
     # What the next message to Hank is about. weeks: the issues he closed. unsent: old emails an update dropped
     "check": {"deleted": [], "weeks": [], "photos": [], "public": [], "late": [], "unsent": []},
     "restored": False,  # the ledger came from a backup: nothing is scheduled until Hank starts clean
@@ -52,7 +52,7 @@ LEDGER = {
     "refused": [],  # Blotato's ID of each post on it that could not be deleted
     "erased": {},  # Blotato's ID of each post that was deleted, and its time: shown again, the answer is old
     "conflict": "",  # since when Blotato shows such a post again
-    "doubt": [],  # posts that the last answer shows with a photo of the Mini, and the one before without it
+    "doubt": [],  # posts that the last answer shows with a photo of the Mini, and the one before without one
     "removed": [],  # photos Hank took out for good
     "withdrawn": {},  # each withdrawn photo Hank is reminded of, whom to ask about it, and the photo posts that waited
     "settings": {},  # the last good label and mailbox: a broken config.json never stops a withdrawal
@@ -84,7 +84,6 @@ class State:
     def __init__(self, root):
         self.root = root
         self.file = root / "state.json"
-        self.sent = set()  # the slots whose posts were sent in this cycle, as long as every answer of the calendar came
 
     def __enter__(self):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -97,7 +96,9 @@ class State:
             for row in self.data["posts"].values():  # an earlier version kept these only in the row
                 row.setdefault("time", row.get("due"))
                 if row.get("media"):
-                    self.data["ties"].setdefault(row["media"], {k: row[k] for k in ("media", "project", "photo", "version")})
+                    self.data["ties"].setdefault(row["media"], {k: row[k] for k in ("project", "photo", "version")})
+            for key, media in [*((k, row.get("media")) for k, row in self.data["posts"].items()), *self.data["uploads"].items()]:
+                self.data["ties"].get(media, {}).setdefault("day", "/".join(key.split("/")[:2]))
             # An earlier version's email can be out of date by now. Hank gets a fresh list instead.
             self.data["check"]["unsent"] += [note["subject"] for note in self.data["outbox"] if "only" not in note]
             self.data["outbox"] = [note for note in self.data["outbox"] if "only" in note]
@@ -330,7 +331,7 @@ class Cycle:
         done = len(data["check"]["deleted"] + data["check"]["late"] + refusals(data, clock))
         if not self.mute and (untold(data, clock) or (now or clock - self.began >= SLOW) and done > self.sent):
             self.sent = done
-            _, count, text = message(self.store, self.api, clock, True)
+            _, count, text = message(self.store, self.api, self.clock, True)
             self.mute = True  # what must go is deleted whatever Mail does, and the end of the cycle tries again
             with suppress(Exception):
                 mail.send_email(self.mailbox, headline(count, "open Blotato's calendar now"), text)
@@ -354,6 +355,7 @@ class Cycle:
 
     def send_mail(self):
         self.tell_check()
+        self.tell_doubles()
         flush(self.store, self.mailbox)
 
     def closings(self):
@@ -402,13 +404,14 @@ class Cycle:
     def tell_check(self):
         """After a closing or a withdrawal, and while a post that only Hank can delete waits in such a place: one message, built
         when it is sent. If Mail fails, the next cycle builds a new one. If the calendar cannot be read, he is told to look,
-        once a day, and gets the list when it can."""
-        data, now = self.store.data, self.clock()
-        once, mine = today(now, "look"), untold(data, now, timedelta() if self.reminded else FINAL)
-        if not (mine or any(data["check"].values()) or refusals(data, now)):
+        once a day and at each new closing or withdrawal, and gets the list when it can."""
+        data, now, check = self.store.data, self.clock(), self.store.data["check"]
+        pressing = untold(data, now, timedelta() if self.reminded else FINAL)
+        if not (pressing or any(check.values())):
             return
-        whole, count, text = message(self.store, self.api, now)
-        if whole or mine or once not in data["mailed"]:
+        once = today(now, "/".join(["look", *check["weeks"], *check["photos"]]))
+        whole, count, text = message(self.store, self.api, self.clock)
+        if whole or pressing or once not in data["mailed"]:
             mail.send_email(self.mailbox, headline(count, "open" + LOOK.removeprefix("Open")), text)
         self.reminded = True
         if not whole:
@@ -422,8 +425,8 @@ class Cycle:
             if brands is BRANDS and self.store.data["mailed"].pop(once, None):  # it works again: the next failure is news
                 self.store.save()
             return result
-        except Exception as exc:  # noqa: BLE001 - the type only: messages can carry private text
-            self.failed = True
+        except Exception as why:  # noqa: BLE001 - the type only: messages can carry private text
+            self.failed, exc = True, why.__cause__ or why
             status = f", HTTP {exc.status}" if getattr(exc, "status", 0) else ""
             status += f": {exc}" if isinstance(exc, MissingKey) else ""
             self.tell(
@@ -474,10 +477,7 @@ class Cycle:
     def permissions(self, photo=None):
         """Every cycle, for every photo still in the calendar. Returns the photos that could not be checked."""
         data = self.store.data
-        try:
-            found = sweep(self.store, self.api, self.clock, self.permitted, self.early, photo, brief=self.busy)
-        finally:  # also if the answer was not whole
-            self.tell_doubles()
+        found = sweep(self.store, self.api, self.clock, self.permitted, self.early, photo, brief=self.busy)
         if not found:
             return None
         unchecked, here = found
@@ -508,19 +508,21 @@ class Cycle:
         return unchecked
 
     def tell_doubles(self):
-        """Two posts that wait on one of the brands' accounts at the same time, whatever they say."""
+        """Two posts on one account at the same time, worked out after this check's deletions. If Mail fails, the next one does."""
         data, index, found = self.store.data, slots(self.store.data), defaultdict(list)
         for post in ahead(data, self.clock()):
             found[post.place, when(post)].append(post)
         for (to, time), posts in found.items():
-            if len(posts) > 1 and to in data["places"]:
+            once = "/".join([to, str(time.timestamp()), *sorted(post.id for post in posts), "double"])
+            if len(posts) > 1 and to in data["places"] and once not in data["mailed"]:
                 what = number(index[to, time][0]["key"]) if index[to, time] else clock_time(posts[0].time)
-                self.tell(
-                    [data["places"][to]], f"{what} · {LABELS[posts[0].platform]} has more than one post",
+                mail.send_email(
+                    self.mailbox, f"{BRANDS[data['places'][to]]} · {what} · {LABELS[posts[0].platform]} has more than one post",
                     "Blotato shows these posts on the same account at the same time. The Mini cannot tell which one you want, so "
-                    "it leaves them all. Delete what must not go out: https://my.blotato.com\n\n" + "\n".join(listed(data, posts)),
-                    once=f"{'/'.join(sorted(post.id for post in posts))}/double",
-                )
+                    "it leaves them all. Delete what must not go out: https://my.blotato.com\n\n"
+                    + "\n".join(listed(data, posts, since=self.began)))
+                data["mailed"][once] = True
+                self.store.save()
 
     def recheck(self, photo):
         """The photo behind an approved post must still be there, unchanged and, for Acacia, permitted."""
@@ -611,15 +613,16 @@ class Cycle:
         for key, draft in data["drafts"].items():
             if key.split("/")[1] == week:
                 draft.setdefault("closed", self.clock().astimezone(CT).isoformat())
-        for row in self.rows(week).values():
-            row.setdefault("stopped", label)
+        for what in [*self.rows(week).values(), *(tie for tie in data["ties"].values() if in_week(tie["day"], week))]:
+            what.setdefault("closed", label)
+        data["uploads"] = {key: media for key, media in data["uploads"].items() if not in_week(key, week)}
         if not closed.get("noticed"):  # each closing is told at once, also a second one of the same week
             data["check"]["weeks"].append(label)
         closed["noticed"] = True
         self.store.save()
         self.check()  # it deletes them now, and in every cycle while one can still turn up
-        waits = {post.id for post in ahead(data, self.clock())}
-        if any(row["status"] in OPEN and row.get("deleted") or row.get("schedule") in waits for row in self.rows(week).values()):
+        if self.waiting_weeks([week], ahead(data, self.clock())) or any(
+                row["status"] in OPEN and row.get("deleted") for row in self.rows(week).values()):
             self.failed = True
         else:
             for preview in self.watched(week):
@@ -640,7 +643,7 @@ class Cycle:
     def stop_line(self, week):
         """How to stop what waits, with the link to the one issue that is open."""
         last = [p for p in self.previews(week) if "issue" in p][-1]
-        return ("To stop the whole week for both brands, close its issue. The Mini then deletes the posts it made for it: "
+        return ("To stop the whole week for both brands, close its issue. The Mini then deletes its posts with a photo: "
                 + self.github(last).link(last["issue"]))
 
     def answer(self, preview, seen):
@@ -693,9 +696,8 @@ class Cycle:
             self.tell(
                 preview["brands"], f"the preview for the week of {week} is out of date",
                 "The tool was updated and its wording is no longer what the preview shows. Nothing more from this preview "
-                f"is scheduled. {sum(row['status'] in OPEN for row in self.rows(week).values())} of the week's posts were "
-                f"already handed to Blotato and still go out. {self.stop_line(week)}\n\nFor a new preview, run this on the "
-                f"Mini:\n{CLI} new-preview --week {week}",
+                f"is scheduled. Posts that were already handed to Blotato still go out. {self.stop_line(week)}\n\n"
+                f"For a new preview, run this on the Mini:\n{CLI} new-preview --week {week}",
                 only=(preview["code"], ["outdated"]),
             )
         elif preview["state"] == "approved":
@@ -710,14 +712,16 @@ class Cycle:
     def ended(self, week):
         return self.today >= date.fromisoformat(week) + timedelta(days=7)
 
+    def waiting_weeks(self, weeks, posts):
+        """Those of these weeks that one of these posts of the Mini came from, wherever it is now."""
+        return {week for post in posts for tie in ours(self.store.data, post) for week in weeks if in_week(tie["day"], week)}
+
     def finish(self):
         """Close the issue of a past week once the Mini finds none of its own posts there. Until then closing it stops them."""
         over = [week for week in sorted({p["week"] for p in self.store.data["previews"]}) if self.watched(week)
                 and self.ended(week) and not any(p["state"] == "approved" for p in self.previews(week))]
-        here = {w.id for w in self.look()} if over else ()
-        for week in over:
-            if any(row.get("schedule") in here for row in self.rows(week).values()):
-                continue
+        here = [*self.look(), *ahead(self.store.data, self.clock(), missing=True)] if over else ()
+        for week in {*over} - self.waiting_weeks(over, here):
             for preview in self.watched(week):
                 preview["state"] = "over"
                 self.shut(preview)
@@ -728,11 +732,12 @@ class Cycle:
         for key, row in self.store.data["posts"].items():
             brand, day, platform = key.split("/")
             if brand in brands and in_week(key, week) and key not in own and row["status"] in EARLIER:
-                groups.setdefault((list(EARLIER).index(row["status"]), brand, day), {})[platform] = row
+                status = "uncertain" if unknown(row) else row["status"]
+                groups.setdefault((list(EARLIER).index(status), brand, day), {})[platform] = row
         lines = []
-        for (_, brand, day), rows in sorted(groups.items()):
+        for (status, brand, day), rows in sorted(groups.items()):
             row, names = [*rows.values()][0], ", ".join(LABELS[p] for p in FEEDS[brand] if p in rows)
-            lines.append(f"{number(f'{brand}/{day}')} · {clock_time(row['due'])} · {names} · {EARLIER[row['status']]}")
+            lines.append(f"{number(f'{brand}/{day}')} · {clock_time(row['due'])} · {names} · {[*EARLIER.values()][status]}")
         return lines
 
     def hand_over(self, preview):
@@ -761,14 +766,14 @@ class Cycle:
             count += row["status"] == "scheduled"
             if row["status"] == "hand":
                 lines += [self.filler(post, other) for other in waits]
-            elif unknown(row):
-                lines += [f"{post} · {EARLIER['uncertain']}. The Mini cannot tell which post is its own, and deletes none",
-                          *listed(data, [other for other in ahead(data, self.clock())
-                                         if key in [one["key"] for one in maybe(data, other)]])]
             elif row["status"] != "scheduled":
                 lines.append(f"{post} · {EARLIER['uncertain']}" if row["status"] == "uncertain" else
                              f"Not scheduled: {post} · {row.get('reason') or NOT_SCHEDULED.get(row['status'], row['status'])}")
         lines.append(f"{BRANDS[brand]}: {count} posts were handed to Blotato.")
+        if texts := [other for other in ahead(data, self.clock()) for who, rows in [owner(data, other)]
+                     if who is UNKNOWN and own & {one["key"] for one in rows}]:
+            lines += ["", "UNKNOWN: nothing proves which of these posts without a photo the Mini made. It never deletes one, also "
+                      "not when you close the week. Only you can:", *listed(data, texts)]
         if earlier := self.earlier(preview["week"], [brand], own):
             lines += ["", "From an earlier preview of this week, and not counted above:", *earlier]
         lines += ["", "Edit or delete them in Blotato's calendar: https://my.blotato.com", self.stop_line(preview["week"])]
@@ -783,13 +788,11 @@ class Cycle:
 
     def filler(self, slot, post):
         """What the email says about a slot that this post took."""
-        data = self.store.data
-        if mine(data, post):  # from another week, or another day
-            made = [f"{number(key)} from the week of {monday(row['due'])}" for key, row in data["posts"].items()
-                    if row.get("schedule") == post.id or row.get("media") in post.urls] or ["from an earlier preview"]
-            return (f"Already filled: {slot} · the Mini's own post {made[0]} waits there, so it made no second one. Closing that "
-                    "week deletes it")
-        return (f"Filled by {'UNKNOWN' if maybe(data, post) else 'you'}: {slot} · a post is there already, so the Mini made none "
+        who, sent = owner(self.store.data, post)
+        if who is OURS:  # from another week, or another day
+            return (f"Already filled: {slot} · the Mini's own post {number(sent[0]['day'])} from the week of "
+                    f"{monday(sent[0]['day'][-10:] + 'T18:00Z')} waits there, so it made no second one. Closing that week deletes it")
+        return (f"Filled by {'UNKNOWN' if who is UNKNOWN else 'you'}: {slot} · a post is there already, so the Mini made none "
                 "and deletes none")
 
     def hand_over_brand(self, preview, batch):

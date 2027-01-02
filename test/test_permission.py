@@ -153,12 +153,13 @@ class Sweep(Mini):
         self.assertEqual(self.deletes(), [])
         self.assertEqual(self.checks()[0].split("They may be public")[1].count("Acacia Roofing A4 · "), 3)
 
-    def test_a_post_whose_photo_was_swapped_is_on_the_list(self):
+    def test_a_post_whose_photo_was_swapped_is_still_the_minis_and_a_copy_like_that_is_on_the_list(self):
         gone = next(iter(self.of_job("704")))
         self.web.schedules[gone]["draft"]["content"].update(mediaUrls=["https://storage.example.invalid/other.jpg"], text="Swapped")
+        self.web.schedules["copy"] = dict(self.web.schedules[gone], sid="copy")
         self.web.labels["704"] = []
         self.assertTrue(self.tick(SUNDAY + timedelta(days=1)))
-        self.assertIn(gone, self.web.schedules)
+        self.assertEqual({gone, "copy"} & set(self.web.schedules), {"copy"})
         self.assertIn(" · photo · Swapped", self.checks()[0])
 
     def test_a_copy_that_cannot_be_deleted_is_on_the_list_and_is_tried_again(self):

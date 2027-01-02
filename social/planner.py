@@ -155,9 +155,9 @@ def render(batches, earlier=()):
         "nothing. To change the words or time of one post, or to delete it, use Blotato's calendar.",
         "",
         "**To stop the week, close this issue.** At the Mini's next check, nothing more of this week is scheduled, and "
-        "the Mini deletes the posts it made for it: both brands, also from an earlier preview. It never deletes a post you "
-        "made by hand. One email then lists every post that Blotato still shows. In any case, open Blotato's calendar and "
-        "check both brands yourself: the Mini can miss a post. If no email comes within 30 minutes, delete the posts there. "
+        "the Mini deletes its posts with a photo: both brands, also from an earlier preview. Only you can delete one without a "
+        "photo or one you made by hand. An email lists every post that Blotato still shows. In any case, open Blotato's calendar "
+        "and check both brands: the Mini can miss a post. If no email comes within 30 minutes, delete the posts there. "
         "Leave the issue open as long as the posts should go out. Editing its text stops nothing, but an edited preview "
         "cannot be approved any more. For another version, ask for a new preview.",
         "",
@@ -180,7 +180,7 @@ def render(batches, earlier=()):
                 link = day["photo"]["link"]
                 lines += [f"![{day['id']}]({link}?raw=true)", "", f"[Open the photo]({link})", ""]
             else:
-                lines += ["No cleared photo: text only, and no Instagram post.", ""]
+                lines += ["No cleared photo: text only, and no Instagram post. **Only you can delete this post later.**", ""]
             # The exact text per feed. Feeds that share a caption share a block.
             texts = {}
             for p in day["platforms"]:

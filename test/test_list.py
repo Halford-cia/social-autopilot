@@ -306,24 +306,3 @@ class OwnPost(OneList):
         self.close(at(6, 11))
         self.assertNotIn(own, self.web.schedules)
         self.assertLess(len(self.web.schedules), before)
-
-
-class OldAnswerText(OneList):
-    def test_a_text_post_is_known_from_the_first_answers_after_it_was_sent(self):
-        """One that does not show it yet loses nothing. A missing one does: test_known.IdNotSeen."""
-        self.web.labels = {}
-        self.tick()
-        self.approve()
-        hidden, real = [], self.web.blotato
-
-        def blotato(method, path, query, body):
-            answer = real(method, path, query, body)
-            if (method, path) == ("GET", "/v2/schedules") and len(self.web.sent) == 2 and not hidden:
-                hidden.append(path)
-                return dict(items=[], count="0")
-            return answer
-
-        with patch.object(self.web, "blotato", blotato):
-            self.go(15)
-        self.assertEqual(len(hidden), 1)
-        self.assertEqual({k: r["schedule"] for k, r in self.data["posts"].items()}, {k: self.one(k) for k in self.data["posts"]})

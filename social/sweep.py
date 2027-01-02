@@ -25,9 +25,9 @@ SOON = timedelta(hours=1)
 FINAL = timedelta(hours=3)
 OPEN = ("scheduled", "uncertain")
 OWN = (*OPEN, "withdrawn")
+OURS, NOT_OURS, UNKNOWN = "OURS", "NOT OURS", "UNKNOWN"
 CLI = ".venv/bin/python -m social.cli"
 LOOK = "Open Blotato's calendar and check both brands"
-UNFINISHED = f"The Mini could not finish. {LOOK}."
 Waiting = namedtuple("Waiting", "id platform place time urls text")
 
 
@@ -39,7 +39,7 @@ class Unclear(Exception):
 
 
 class Incomplete(RemoteError):
-    """Blotato's list ended before its own count, or an entry came without its details. found: what it did show."""
+    """A page failed, the list ended before its own count, or an entry came without its details. found: what it did show."""
 
     def __init__(self, found):
         super().__init__()
@@ -55,18 +55,21 @@ def waiting(api):
         count = (page := api.get(path, **params)).get("count")
         return page
 
-    for item in pages(get, "/schedules"):
-        seen += 1
-        draft = item.get("draft") or {}
-        content, target = draft.get("content") or {}, dict(draft.get("target") or {})
-        if not (item.get("scheduledAt") and content and target.get("targetType")):
-            continue
-        urls = set(content.get("mediaUrls") or [])
-        for extra in content.get("additionalPosts") or []:
-            urls |= set(extra.get("mediaUrls") or [])
-        target["accountId"] = draft.get("accountId") or (item.get("account") or {}).get("id")
-        found.append(Waiting(item["id"], target.get("targetType"), account(target.get("targetType"), target),
-                             item["scheduledAt"], urls, content.get("text") or ""))
+    try:
+        for item in pages(get, "/schedules"):
+            seen += 1
+            draft = item.get("draft") or {}
+            content, target = draft.get("content") or {}, dict(draft.get("target") or {})
+            if not (item.get("scheduledAt") and content and target.get("targetType")):
+                continue
+            urls = set(content.get("mediaUrls") or [])
+            for extra in content.get("additionalPosts") or []:
+                urls |= set(extra.get("mediaUrls") or [])
+            target["accountId"] = draft.get("accountId") or (item.get("account") or {}).get("id")
+            found.append(Waiting(item["id"], target.get("targetType"), account(target.get("targetType"), target),
+                                 item["scheduledAt"], urls, content.get("text") or ""))
+    except Exception as exc:  # noqa: BLE001 - whatever failed on a later page, the earlier ones count
+        raise Incomplete(found) from exc
     if len(found) < seen or str(count).isdecimal() and seen < int(count):
         raise Incomplete(found)
     return found
@@ -78,7 +81,7 @@ def read(store, api, clock):
     A post whose delete Blotato confirmed cannot wait there. If one is shown again it is deleted and the calendar read once
     more. If it is still there, the answer is old or the delete did not hold: that is a "conflict", nothing is learned from
     this answer, and nothing is scheduled on it. A post deleted while the pages came in is no such case."""
-    data, before, sent, store.sent = store.data, set(store.data["erased"]), store.sent, set()
+    data, before = store.data, set(store.data["erased"])
     try:
         calendar = waiting(api)
         if back := [w for w in calendar if w.id in before]:
@@ -92,8 +95,8 @@ def read(store, api, clock):
     if any(w.id in before for w in calendar):
         data["conflict"] = data["conflict"] or clock().isoformat()
     else:
-        data["conflict"], store.sent = "", sent
-        learn(data, calendar, clock(), sent)
+        data["conflict"] = ""
+        learn(data, calendar, clock())
     store.save()
     return calendar
 
@@ -119,15 +122,10 @@ def when(post):
     return datetime.fromisoformat(post.time)
 
 
-def looks(to, time, text):
-    return to, datetime.fromisoformat(time), words(text)
-
-
-def origin(photo, media=None):
+def origin(photo, **more):
     """What the ledger keeps about a post's photo: enough to ask for its permission again, and to know the picture."""
     source = photo["source"]
-    return dict(media=media, sha=photo["sha"], photo=photo_ref(source), project=source.get("project_id"),
-                version=source.get("version"))
+    return dict(more, sha=photo["sha"], photo=photo_ref(source), project=source.get("project_id"), version=source.get("version"))
 
 
 def slot(batch, day, platform, to=None):
@@ -164,59 +162,62 @@ def filled(index, post):
 
 
 def unknown(row):
-    """The Mini sent this post without a photo and never learned which entry in Blotato it is."""
-    return row["status"] in OPEN and bool(row.get("text")) and not (row.get("schedule") or row.get("media"))
+    """The Mini sent this post without a photo, so nothing in Blotato's calendar proves which entry it is."""
+    return row["status"] in OPEN and bool(row.get("text")) and not row.get("media")
 
 
-def maybe(data, post):
-    """The unknown posts of the Mini that this one can be: in that slot or with those words. Nothing is deleted on a guess."""
-    return [row | dict(key=key, closed=row.get("stopped", "")) for key, row in data["posts"].items()
-            if unknown(row) and row["to"] == post.place and not mine(data, post)
-            and (datetime.fromisoformat(row["time"]) == when(post) or words(row["text"]) == words(post.text))]
+def owner(data, post):
+    """Who made this post: the one answer behind every delete, every free slot and every email. Only what is OURS is deleted.
+    OURS, and each upload behind it: it carries the address of a photo the Mini uploaded, or its ID was once seen on exactly
+    what the Mini sent, with that address. Such an ID counts whatever is changed in the post later.
+    UNKNOWN, and the text posts of the Mini it can be: Blotato ties no calendar ID to what was sent, and matching words prove
+    nothing. Also one that was just seen without the Mini's photo and now shows it: this answer can be old."""
+    proved = [row["media"] for row in data["posts"].values() if row.get("media") and row.get("schedule") == post.id]
+    if found := dict.fromkeys(proved + sorted(post.urls & data["ties"].keys()) * (post.id not in data["doubt"])):
+        return OURS, [data["ties"][url] for url in found]
+
+    def like(row):
+        apart = abs(when(post) - datetime.fromisoformat(row["time"]))
+        return not apart or post.id in row.get("like", ()) or words(row["text"]) == words(post.text) and apart < 7 * DAY
+
+    rows = [row | dict(key=key, closed=row.get("closed", "")) for key, row in data["posts"].items()
+            if unknown(row) and row["to"] == post.place and like(row)]
+    return (UNKNOWN if rows or post.id in data["doubt"] else NOT_OURS), rows
 
 
-def carried(data, post):
-    """The photos in it that the Mini uploaded, known by their address, unless it was just seen without: this answer can be old."""
-    return [data["ties"][url] for url in sorted(post.urls & data["ties"].keys())] if post.id not in data["doubt"] else []
-
-
-def carries(row, post):
-    """The photo in it is the one the Mini put there, or both have none. With another photo it is Hank's."""
-    return row["media"] in post.urls if row.get("media") else not post.urls
-
-
-def mine(data, post):
-    """Made by the Mini: known by the address of a photo it uploaded, or by Blotato's ID. Every other post is Hank's."""
-    return bool(carried(data, post)) or post.id not in data["doubt"] and any(
-        row.get("schedule") == post.id and carries(row, post) for row in data["posts"].values())
+def ours(data, post):
+    """The uploads behind a post the Mini made. None: it did not, or nobody knows."""
+    who, uploads = owner(data, post)
+    return uploads if who is OURS else []
 
 
 def pictures(data, index, post):
-    """The photos a post is about: those it carries or, for one that is not the Mini's, those of the slots it is in."""
-    return carried(data, post) or [what for what in filled(index, post) if what.get("photo") and not mine(data, post)]
+    """The photos a post is about: the Mini's own behind it or, for any other post, those of the slots it is in."""
+    return ours(data, post) or [what for what in filled(index, post) if what.get("photo")]
 
 
 def yours(data, posts):
     """(slot, post) for each post that is not the Mini's and is in a slot of a closed week or of a withdrawn photo."""
     index, out = slots(data), taken_out(data) | data["withdrawn"].keys()
-    return [(found[0]["key"], post) for post in sorted(posts, key=when) if not mine(data, post) and (found := [
-        what for what in maybe(data, post) + filled(index, post) if what["closed"] and not data["restored"]
-        or not out.isdisjoint({what.get("photo"), what.get("sha")})])]
+    return [(found[0]["key"], post) for post in sorted(posts, key=when) for who, rows in [owner(data, post)]
+            if who is not OURS and (found := [what for what in rows + filled(index, post) if what["closed"]
+                                              and not data["restored"] or not out.isdisjoint({what.get("photo"), what.get("sha")})])]
+
+
+def pressing(data, now, post, final=timedelta()):
+    """Was it not named today, or is it this close to its time?"""
+    return data["mailed"].get("named/" + post.id) != today(now, "") or when(post) - now < final
 
 
 def untold(data, now, final=None):
-    """Must Hank hear of one of those now: never named yet or, with final, not named today, or this close to its time?"""
-    return any("named/" + post.id not in data["mailed"] if final is None else unnamed(data, now, post) or when(post) - now < final
-               for _, post in yours(data, ahead(data, now)))
-
-
-def unnamed(data, now, post):
-    return data["mailed"].get("named/" + post.id) != today(now, "")
+    """Must Hank hear now of a post that only he can delete? One never named yet or, with final, any that is pressing."""
+    return any("named/" + post.id not in data["mailed"] if final is None else pressing(data, now, post, final)
+               for _, post in yours(data, ahead(data, now))) or final is not None and bool(refusals(data, now))
 
 
 def refusals(data, now):
     """The waiting posts that Blotato did not delete and that Hank has not heard of today."""
-    return [post for post in ahead(data, now) if post.id in data["refused"] and unnamed(data, now, post)]
+    return [post for post in ahead(data, now) if post.id in data["refused"] and pressing(data, now, post)]
 
 
 def monday(stamp):
@@ -227,16 +228,16 @@ def recent(stamp, now):
     return bool(stamp) and now - datetime.fromisoformat(stamp) < SURE
 
 
-def present(data):
+def present(data, missing=False):
     """The one list: every post of the newest answer, with those it left out if it was not whole, and those that were to go
-    out since. Who made one (mine) and what it is in the way of (yours) is worked out from it each time."""
+    out since. owner and yours are worked out from it each time. missing: also those that one whole answer did not show."""
     return [Waiting(*(entry[part] for part in Waiting._fields))._replace(urls=set(entry["urls"]))
-            for entry in data["shown"].values() if not entry["gone"]]
+            for entry in data["shown"].values() if missing or not entry["gone"]]
 
 
-def ahead(data, now):
+def ahead(data, now, missing=False):
     """Those of them that still wait, as far as anyone knows without another look."""
-    return [post for post in present(data) if not past(post.time, now)]
+    return [post for post in present(data, missing) if not past(post.time, now)]
 
 
 def there(data, what):
@@ -248,36 +249,35 @@ def had(data, to, week, now, start=""):
     """(times, words and photos this account gets or may have got in that week, those it seems to get, those it seems to get no
     more). A post whose time has passed may have gone out, whatever the calendar says later. Any other one of Hank's counts
     once it was there for an hour since `start`, until two checks did not find it. A withdrawn picture stays out."""
-    sure, here, gone, own = set(), set(), set(), {row.get("schedule") for row in data["posts"].values()}
+    sure, here, gone = set(), set(), set()
     for row in data["posts"].values():
         if row.get("to") == to and monday(row["time"]) == week:
             if row["status"] == "withdrawn" or row["status"] in OPEN and not row.get("schedule"):
                 sure |= {row.get("photo"), row.get("sha"), words(row.get("text")) if row["status"] in OPEN else None}
     for entry in data["shown"].values():
         if entry["place"] == to and monday(entry["time"]) == week:
-            certain = entry["id"] in own or data["ties"].keys() & entry["urls"] or not recent(max(entry["since"], start), now)
+            post = Waiting(entry["id"], "", to, entry["time"], set(entry["urls"]), entry["text"])
+            certain = ours(data, post) or not recent(max(entry["since"], start), now)
             (sure if past(entry["time"], now) or certain and not entry["gone"] else gone if entry["gone"] else here).update(
                 [*entry["parts"], datetime.fromisoformat(entry["time"])])
     return [part - {None, ""} for part in (sure, here, gone)]
 
 
-def learn(data, calendar, now, sent=(), whole=True):
-    """Bring the list up to date from an answer of the calendar, and each post of the Mini with it: its ID, account, time and
-    words as they are now. The ID is found by the address of the photo. Of a text post it is the one new entry like it in the
-    first answers after it was `sent`. Once an answer is missing nothing proves it any more. whole: every post was in it."""
+def learn(data, calendar, now, whole=True):
+    """Bring the list up to date from an answer of the calendar. The ID of a post with a photo is proved by the one entry that
+    is exactly what was sent, with its address. For a text post every entry that it can be is kept. whole: all were in it."""
     here, stamp, shown = {w.id: w for w in calendar}, now.isoformat(), data["shown"]
     last = {entry["id"]: entry["urls"] for entry in sorted(shown.values(), key=lambda entry: entry["gone"] or "~")}
     # Which posts show a photo of the Mini now, and did not when they were last seen.
     data["doubt"] = [w.id for w in calendar if w.id in last and (w.urls & data["ties"].keys()) - set(last[w.id])]
-    for key, row in data["posts"].items():
-        if row["status"] in OPEN and not row.get("schedule") and row.get("text"):
-            like = looks(row["to"], row["time"], row["text"])
-            found = [w.id for w in calendar if looks(*w[2:4], w.text) == like and carries(row, w)
-                     and (row.get("media") or key in sent and w.id not in last)]
+    for row in data["posts"].values():
+        if row["status"] in OPEN and not row.get("schedule") and row.get("text") and row.get("media"):
+            sent = row["to"], datetime.fromisoformat(row["time"]), words(row["text"])
+            found = [w.id for w in calendar if row["media"] in w.urls and (w.place, when(w), words(w.text)) == sent]
             if len(found) == 1:
                 row.update(schedule=found[0], status="scheduled")
-        if (post := here.get(row.get("schedule"))) and carries(row, post):
-            row.update(to=post.place, time=post.time, text=post.text)
+        if post := row.get("media") and here.get(row.get("schedule")):
+            row["time"] = post.time
 
     # Every post that waited, at each time and with each wording, until its week is over. Hank's with a photo are kept longer:
     # he must hear of them if that photo is withdrawn later.
@@ -285,7 +285,11 @@ def learn(data, calendar, now, sent=(), whole=True):
     for post in calendar:
         seen.add(key := "|".join((post.id, post.time, words(post.text))))
         old = shown.get(key)
-        ties = carried(data, post) + [what for what in filled(index, post) if post.urls and words(what["text"]) == words(post.text)]
+        who, sent = owner(data, post)
+        for row in sent if who is UNKNOWN else ():
+            data["posts"][row["key"]]["like"] = sorted({*row.get("like", ()), post.id})
+        ties = [data["ties"][url] for url in post.urls & data["ties"].keys()] + [
+            what for what in filled(index, post) if post.urls and words(what["text"]) == words(post.text)]
         shown[key] = dict(post._asdict(), urls=sorted(post.urls), gone="", seen=stamp,
                           since=old["since"] if old and not old["gone"] else stamp, parts=[
                               words(post.text), *(tie.get(part) for tie in ties for part in ("photo", "sha"))])
@@ -311,30 +315,26 @@ def delete(api, i):
         try:
             api.delete("/schedules/" + quote(i, safe=""))
             return True
-        except RemoteError as exc:
-            if exc.status:
-                return (again or None) if exc.status == 404 else False
+        except Exception as exc:  # noqa: BLE001 - also a missing key: the photos of the other posts are still checked
+            if status := getattr(exc, "status", 0):
+                return (again or None) if status == 404 else False
     return False
 
 
-def take_down(store, api, doomed, now):
-    """Delete these waiting posts, the next one to go out first. Returns whether there is news. A refused delete is tried in
-    every cycle and stays on the list until the post is gone. Hank hears of it at once, and then once a day for each post."""
-    data, check, news = store.data, store.data["check"], False
-    rows = {row.get("schedule"): row for row in data["posts"].values()}
-    for post in sorted(doomed, key=when):
-        done = delete(api, post.id)
-        data["refused"] = [i for i in data["refused"] if i != post.id] + [post.id] * (done is False)
-        if done is False:
-            news = news or unnamed(data, now, post)
-            continue
+def take_down(store, api, post, now):
+    """Delete this waiting post. Returns whether there is news. A refused delete is tried in every cycle and stays on the list
+    until the post is gone. Hank hears of it at once, and then once a day for each post."""
+    data, done = store.data, delete(api, post.id)
+    news = done or done is False and pressing(data, now, post)
+    data["refused"] = [i for i in data["refused"] if i != post.id] + [post.id] * (done is False)
+    if done is not False:
         data["shown"] = {key: entry for key, entry in data["shown"].items() if entry["id"] != post.id or past(entry["time"], now)}
-        if done:
-            news = True
-            check["deleted"].append(post.id)
-            data["erased"][post.id] = post.time
-            if post.id in rows:
-                rows[post.id]["deleted"] = True
+    if done:
+        data["check"]["deleted"].append(post.id)
+        data["erased"][post.id] = post.time
+        for row in data["posts"].values():
+            if row.get("schedule") == post.id:
+                row["deleted"] = True
     store.save()
     return news
 
@@ -368,6 +368,7 @@ class Permission:
             self.blame(tie)
         elif self.asked[ref] == "ok" and withdrawn.get(tie["photo"], {}).get("version", "") == ref[2]:
             del withdrawn[tie["photo"]]  # the job has its label back
+            self.data["check"]["photos"] = [x for x in self.data["check"]["photos"] if x != name(tie["photo"], tie["project"])]
         return self.asked[ref]
 
     def blame(self, tie):
@@ -378,23 +379,17 @@ class Permission:
         return sorted({name(*ref[:2]) for ref, verdict in self.asked.items() if verdict == "retry"})
 
 
-def stopped(data):
-    """{Blotato's ID, or the address of a photo: the closing} for what the Mini made for a closed week."""
-    return {row[part]: row["stopped"] for row in data["posts"].values() if row.get("stopped") for part in ("schedule", "media")
-            if row.get(part)}
-
-
 def go_through(store, api, clock, permission, posts):
     """The one loop: waiting posts by their time. What the Mini made and must go is deleted before the next photo is asked about:
     of a closed week, with a withdrawn photo, or due within the hour with one that nobody could check. For any other post
     the photo is only asked about, so that Hank hears of it."""
-    data, index, check, closed = store.data, slots(store.data), store.data["check"], stopped(store.data)
+    data, index, check = store.data, slots(store.data), store.data["check"]
     rows = {row["schedule"]: row for row in data["posts"].values() if row.get("schedule")}
     for post in sorted(posts, key=when):
-        row, own = rows.get(post.id, {}), carried(data, post)
-        if found := {post.id} & closed.keys() or ({tie["media"] for tie in own} & closed.keys() if not row else ()):
-            if take_down(store, api, [post], clock()):
-                check["weeks"] = sorted({*check["weeks"], *(closed[one] for one in found)})
+        row, own = rows.get(post.id, {}), ours(data, post)
+        if closed := {tie["closed"] for tie in own if tie.get("closed")}:
+            if take_down(store, api, post, clock()):
+                check["weeks"] = sorted({*check["weeks"], *closed})
             continue
         for tie in pictures(data, index, post):
             near = timedelta() < when(post) - clock() < SOON
@@ -403,7 +398,7 @@ def go_through(store, api, clock, permission, posts):
                 data["refused"].remove(post.id)  # it may stay
             if not own or verdict != "held" and not (verdict == "retry" and near):
                 continue
-            if take_down(store, api, [post], clock()):
+            if take_down(store, api, post, clock()):
                 if verdict == "held":
                     permission.blame(tie)
                 elif post.id in data["erased"]:
@@ -422,18 +417,18 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
     many minutes. So what is due within the hour or known to go (photo: one that was just found) comes first, as it was last
     seen. brief: nothing more. A post of the last day counts too, so that Hank hears of it."""
     data, permission, now = store.data, Permission(store.data, permitted, early), clock()
-    index, closed, known = slots(data), stopped(data), {photo, *data["withdrawn"]}
-    go_through(store, api, clock, permission, [post for post in ahead(data, now) if when(post) - now < SOON or post.id in closed
-                                               or known & {tie["photo"] for tie in pictures(data, index, post)}])
+    index, known = slots(data), {photo, *data["withdrawn"]}
+    go_through(store, api, clock, permission, [post for post in ahead(data, now) if when(post) - now < SOON or any(
+        tie.get("closed") or tie["photo"] in known for tie in pictures(data, index, post))])
     if brief:
         return None
     try:
         calendar, short = read(store, api, clock), None
     except Incomplete as exc:
-        calendar, short = exc.found, exc  # what it does show is taken down now, and nothing more is concluded
+        calendar, short = ahead(data, clock()), exc  # with what it did show. Nothing more is concluded from it
     go_through(store, api, clock, permission, calendar)
-    # Every job of a week still to come is asked about, also one without any post that is known here.
-    jobs = [origin(day["photo"]) for name, draft in data["drafts"].items() if name.count("/") == 1 and "batch" in draft
+    # Every job of a week still to come is asked about, whatever Blotato answered and whatever became of its preview.
+    jobs = [origin(day["photo"]) for draft in data["drafts"].values() if "batch" in draft
             for day in draft["batch"]["days"] if day["photo"] and not past(day["time"], clock())]
     for job in jobs:
         permission.ask(job)
@@ -445,7 +440,7 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
     # Just removed by Hank, or never finished: their earlier posts are all named, whatever their age.
     again = {photo for photo, tie in data["withdrawn"].items() if "waited" not in tie}
     for key, row in sorted(data["posts"].items()):
-        if row.get("stopped") and row.get("deleted") and row["status"] in OPEN:
+        if row.get("closed") and row.get("deleted") and row["status"] in OPEN:
             if not data["conflict"] and there.isdisjoint({row["schedule"], row.get("media")}):
                 del data["posts"][key]  # only such a slot is open again
         elif (row.get("media") and row["status"] in OWN and row.get("schedule") not in here
@@ -455,7 +450,7 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
                 check["public"].append(line(key, row))
                 permission.blame(row)
             row["status"] = "withdrawn"
-    for post in [post for post in present(data) if past(post.time, clock()) and not mine(data, post)]:
+    for post in [post for post in present(data) if past(post.time, clock()) and not ours(data, post)]:
         once = "public/" + post.id
         for what in filled(index, post):
             if (what.get("photo") in again or once not in data["mailed"] and not past(post.time, day)) and (
@@ -463,11 +458,14 @@ def sweep(store, api, clock, permitted, early=lambda: None, photo=None, brief=Fa
                     or what.get("photo") and permission.ask(what) == "held"):
                 data["mailed"][once] = True
                 check["public"].append(line(what["key"], dict(time=post.time))
-                                       + (" · UNKNOWN who made it" if maybe(data, post) else " · made by you"))
+                                       + (" · UNKNOWN who made it" if owner(data, post)[0] is UNKNOWN else " · made by you"))
                 break
-    for photo, tie in list(data["withdrawn"].items()):  # the daily reminder ends when all that waited are gone
-        if (here.isdisjoint(tie.setdefault("waited", [w.id for w in calendar if w.urls]))
-                and photo not in {job["photo"] for job in jobs} or permission.ask(tie) == "ok"):
+    # A withdrawal stays on record while its slot is ahead or a post about it may wait. "waited" is only for the daily list.
+    left = ahead(data, clock(), missing=True)
+    about = {tie["photo"] for tie in [*jobs, *(what for w in left for what in pictures(data, index, w))]}
+    for photo, tie in list(data["withdrawn"].items()):
+        waited = tie.setdefault("waited", [w.id for w in calendar if w.urls])
+        if photo not in about and {w.id for w in left}.isdisjoint(waited) or permission.ask(tie) == "ok":
             data["withdrawn"].pop(photo, None)
     return permission.unanswered(), here
 
@@ -482,35 +480,34 @@ def headline(count, rest):
         BRANDS.values()) + " · " + rest
 
 
-def by_hand(data, posts, older=()):
+def by_hand(data, posts, since):
     """What only Hank can delete: how many, and the text with which every email about a closing or a withdrawal begins."""
-    found = [f"  {number(key)} ·{listed(data, [post], older=older)[0][1:]}"
-             + " · UNKNOWN: it may be the Mini's own" * bool(maybe(data, post)) for key, post in yours(data, posts)]
-    return len(found), ["These posts were made by hand, or the Mini has no record of making them. They wait in the place of a "
+    found = [f"  {number(key)} ·{listed(data, [post], since=since)[0][1:]}"
+             + " · UNKNOWN: it may be the Mini's own" * (owner(data, post)[0] is UNKNOWN) for key, post in yours(data, posts)]
+    return len(found), ["These posts were made by hand, or nothing proves that the Mini made them. They wait in the place of a "
                         "withdrawn photo or a closed week. ONLY YOU CAN DELETE THEM, the Mini never does. They go out unless you "
                         "do:\n" + "\n".join(found)] * bool(found)
 
 
-def message(store, api, now, first=False):
+def message(store, api, clock, first=False):
     """(True, how many posts still wait, the text): the one message after a closing or a withdrawal, from the calendar as it is
     now, sent or printed at once. False: the answer was not whole. first: the first email does not wait for an answer. What
     was not in the answer is named from the list, with the time it was last seen."""
-    data, whole = store.data, True
+    data, since, whole = store.data, clock(), True
     try:
-        calendar = [] if first else waiting(api)
-    except Exception as exc:  # noqa: BLE001 - whatever failed, only the calendar itself can answer
-        calendar, whole = getattr(exc, "found", []), False
-    fresh = {w.id for w in calendar}
-    older = [] if whole and not first else [post for post in ahead(data, now) if post.id not in fresh]
-    calendar, older = calendar + older, [post.id for post in older]
+        calendar = ahead(data, since) if first else read(store, api, clock)
+    except Incomplete:
+        calendar, whole = ahead(data, clock()), False
     check, here = data["check"], {w.id for w in calendar}
     count, stuck = len(set(check["deleted"]) - here), here.intersection(data["refused"])
-    hand, text = by_hand(data, calendar, older)
+    hand, text = by_hand(data, calendar, since)
+    photos = ["Withdrawn, or changed in CompanyCam after the preview was made:\n"
+              + "\n".join("  " + photo for photo in few(check["photos"]))] * bool(check["photos"])
     if not whole:
         if stuck:
             text.append("Blotato did not delete these. Do not wait for the Mini:\n" + "\n".join(
-                listed(data, [w for w in calendar if w.id in stuck], stuck, older)))
-        text.append(UNFINISHED + " More may wait there than is named here." * bool(text))
+                listed(data, [w for w in calendar if w.id in stuck], stuck, since)))
+        text += [*photos, f"The Mini could not finish. {LOOK}." + " More may wait there than is named here." * bool(text)]
         return False, len(stuck) + hand, "\n\n".join(text)
     text.append(f"Deleted {count} post{'s' * (count != 1)}. " + f"Now o{LOOK[1:]}: https://my.blotato.com")
     if stuck:
@@ -522,9 +519,7 @@ def message(store, api, now, first=False):
         text.append(f"The issue for the week of {issue} was closed. Its approval schedules nothing more, even if the issue "
                     "is reopened. For another preview, if you have not asked for one yet, run this on the Mini:\n"
                     f"{CLI} new-preview --week {issue.split(' · ')[0]}")
-    if check["photos"]:
-        text.append("Withdrawn, or changed in CompanyCam after the preview was made:\n"
-                    + "\n".join("  " + photo for photo in few(check["photos"])))
+    text += photos
     if check["late"]:
         text.append("CompanyCam gave no usable answer about these photos, and their posts were due within the hour, so they were "
                     "taken down. The Mini does not make them again. As soon as CompanyCam works and shows the permission label on "
@@ -536,7 +531,7 @@ def message(store, api, now, first=False):
     if posts := [w for w in calendar if w.urls or everything or w.id in stuck]:
         text.append(("Blotato still shows these posts" if everything else
                      "Blotato still shows these posts with a photo, and any of them may carry the withdrawn one")
-                    + ". They go out unless you delete them:\n" + "\n".join(listed(data, posts, stuck, older)))
+                    + ". They go out unless you delete them:\n" + "\n".join(listed(data, posts, stuck, since)))
     text.append("The Mini can miss a post or a copy. Go by the calendar and the public profiles, not by this message."
                 + (" The Mini emails it once a day until every photo post that waited at the withdrawal is gone."
                    if check["photos"] else "")
@@ -553,19 +548,21 @@ def told(store, now, done=True, screen=False):
     if done:
         if data["check"]["photos"]:
             data["mailed"][today(now, "photos")] = True
-        data["mailed"].pop(today(now, "look"), None)  # the next time Blotato does not answer is news
+        # The next time Blotato does not answer is news.
+        data["mailed"] = {key: sent for key, sent in data["mailed"].items() if not key.startswith(today(now, "look"))}
         data["check"] = {part: [] for part in data["check"]}
     store.save()
 
 
-def listed(data, posts, stuck=(), older=()):
+def listed(data, posts, stuck=(), since=None):
     """One line for each post. The account is the ID in Blotato's own entry. It is shown as a brand only if Blotato itself
-    reported that ID under the brand's name. older: those that are only known from an earlier answer."""
-    seen = {entry["id"]: entry.get("seen") or entry["since"] for entry in data["shown"].values() if not entry["gone"]}
+    reported that ID under the brand's name. since: one that no answer showed after that says when it was last seen."""
+    seen = {entry["id"]: entry["seen"] for entry in data["shown"].values()
+            if since and not entry["gone"] and datetime.fromisoformat(entry["seen"]) < since}
     return ["  " + " · ".join([
         clock_time(w.time), BRANDS.get(data["places"].get(w.place)) or f"account {w.place.split()[-1]}",
         LABELS.get(w.platform, str(w.platform)), "photo" if w.urls else "no photo", words(w.text)[:60] or "no words"])
-        + " · COULD NOT DELETE" * (w.id in stuck) + (f" · last seen {clock_time(seen[w.id])}" if w.id in older else "")
+        + " · COULD NOT DELETE" * (w.id in stuck) + (f" · last seen {clock_time(seen[w.id])}" if w.id in seen else "")
         for w in sorted(posts, key=when)]
 
 

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from base import SUNDAY
 from test_known import A2, MONDAY, Known, at
 
-from social.sweep import Waiting, learn, read
+from social.sweep import OURS, UNKNOWN, Waiting, learn, owner, read
 from social.workflow import post_body
 
 OTHER = "https://storage.example.invalid/second.jpg"
@@ -253,7 +253,8 @@ class OldAnswer(Calendar):
         self.filled()
         self.tick(SUNDAY + timedelta(hours=1))
         self.assertEqual(self.statuses(A2), {})  # not sure yet
-        self.assertEqual((self.deleted(self.close()), set(self.web.schedules)), ([27], {"by hand"}))
+        self.assertEqual((self.deleted(self.close()), len(self.web.schedules)), ([14], 14))  # his, and 13 text posts
+        self.assertIn("by hand", self.web.schedules)
 
     def test_one_without_the_photo_is_neither_sent_again_nor_deleted(self):
         self.tick()
@@ -544,13 +545,24 @@ class ByHand(Calendar):
         self.assertEqual((len(told), told[0][2].count("Tue Dec 01, 12:15 PM CT"), self.sent_to(A2)), (1, 2, 2))
         self.assertNotEqual(self.data["posts"][A2]["schedule"], "by hand")
 
-    def test_of_two_alike_without_a_photo_neither_becomes_the_minis(self):
-        row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words")
+    def test_a_text_post_is_never_proved_and_each_one_it_can_be_is_remembered(self):
+        row = dict(to="page", time="2026-12-01T18:15:00+00:00", text="Words", status="scheduled")
         posts = [Waiting(i, "facebook", "page", row["time"], set(), "Words") for i in ("one", "two")]
-        for count, sent, found in ((2, {A2}, None), (1, {A2}, "one"), (1, (), None)):  # sent: every answer since then came
-            data = dict(self.data, posts={A2: dict(row, status="scheduled")}, shown={})
-            learn(data, posts[:count], SUNDAY, sent)
-            self.assertEqual(data["posts"][A2].get("schedule"), found)
+        for count in (1, 2):
+            data = dict(self.data, posts={A2: dict(row)}, shown={})
+            learn(data, posts[:count], SUNDAY)
+            self.assertEqual((data["posts"][A2].get("schedule"), data["posts"][A2]["like"]), (None, ["one", "two"][:count]))
+            changed = posts[0]._replace(time="2026-12-03T18:15:00+00:00", text="Others")
+            self.assertEqual(owner(data, changed)[0], UNKNOWN)
+
+    def test_a_proved_id_counts_whatever_is_changed_and_a_copy_only_with_the_address(self):
+        self.approve()
+        self.hour(1)
+        row = self.data["posts"][A2.replace("facebook", "instagram")]
+        for i, urls, mine in ((row["schedule"], set(), True), (row["schedule"], {OTHER}, True), ("copy", {row["media"]}, True),
+                              ("copy", {OTHER}, False)):
+            post = Waiting(i, "instagram", "elsewhere", at(3, 9).isoformat(), urls, "Others")
+            self.assertEqual(owner(self.data, post)[0] is OURS, mine)
 
     def test_a_new_preview_offers_the_slot_again(self):
         self.approve()
@@ -601,8 +613,7 @@ class HandOver(Calendar):
 
     def test_one_deleted_while_the_pages_came_in_is_not_learned_again(self):
         post = Waiting("one", "facebook", "page", "2026-12-01T18:15:00+00:00", set(), "Words")
-        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, conflict="", refused=[]), sent=set(),
-                                save=lambda: None)
+        store = SimpleNamespace(data=dict(posts={}, drafts={}, ties={}, shown={}, erased={}, conflict="", refused=[]), save=lambda: None)
 
         def waiting(_):
             store.data["erased"]["one"] = post.time
